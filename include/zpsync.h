@@ -47,6 +47,8 @@ typedef enum {
   ZPSYNC_SUITE_HYBRID_PQC_RESERVED = 3
 } zpsync_suite_e;
 
+typedef void (*zpsync_log_fn)(const char *msg, void *user_ctx);
+
 typedef struct {
   const uint8_t *secret;       /**< Shared secret S (required) */
   size_t secret_len;           /**< Length of S in bytes (> 0) */
@@ -68,6 +70,10 @@ typedef struct {
   uint32_t dht_timeout_ms;     /**< Default: 4000 ms */
   uint32_t punch_timeout_ms;   /**< Default: 2500 ms */
   uint64_t time_window_override; /**< 0 = current UTC minute/hour */
+
+  /* Optional real-time diagnostic callback */
+  zpsync_log_fn log_cb;
+  void *log_user;
 } zpsync_config_s;
 
 typedef struct {

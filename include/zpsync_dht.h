@@ -149,6 +149,9 @@ int zpsync_dht_encode_bep44_put_imm(const uint8_t tx_id[2],
  * @brief Compares Kademlia 160-bit XOR distance: returns <0 if `a` is closer to
  *        @p target than `b`, >0 if farther, 0 if equal.
  */
+uint32_t zpsync_dht_common_prefix_bits(const uint8_t a[ZPSYNC_DHT_NODE_ID_BYTES],
+                                       const uint8_t b[ZPSYNC_DHT_NODE_ID_BYTES]);
+
 int zpsync_dht_xor_cmp(const uint8_t target[ZPSYNC_DHT_NODE_ID_BYTES],
                        const uint8_t a[ZPSYNC_DHT_NODE_ID_BYTES],
                        const uint8_t b[ZPSYNC_DHT_NODE_ID_BYTES]);
@@ -177,8 +180,15 @@ int zpsync_dht_rendezvous(const uint8_t *secret, size_t secret_len,
                           uint32_t timeout_ms, zpsync_dht_peer_s *out_peers,
                           size_t max_peers);
 
-#define ZPSYNC_DHT_MAX_FRONTIER 64U
+#define ZPSYNC_DHT_MAX_FRONTIER 128U
 #define ZPSYNC_DHT_MAX_RESPONDERS 16U
+#define ZPSYNC_DHT_MAX_VISITED 512U
+#define ZPSYNC_DHT_MAX_BOOTSTRAPS 8U
+
+typedef struct {
+  uint8_t ip[4];
+  uint16_t port;
+} zpsync_dht_visited_s;
 
 typedef struct {
   uint8_t node_id[ZPSYNC_DHT_NODE_ID_BYTES];
@@ -188,12 +198,14 @@ typedef struct {
   size_t token_len;
   uint8_t announced;
   uint64_t last_query_ms;
+  uint64_t last_announce_ms;
 } zpsync_dht_responder_s;
 
 typedef struct {
   zpsync_sock_t sock;
   uint8_t self_id[ZPSYNC_DHT_NODE_ID_BYTES];
   uint8_t info_hashes[3][ZPSYNC_DHT_NODE_ID_BYTES];
+  uint8_t active_target_idx;
   uint16_t local_announce_port;
   uint64_t utc_now_s;
   uint8_t has_self_filter;
@@ -202,8 +214,12 @@ typedef struct {
 
   zpsync_dht_node_s frontier[ZPSYNC_DHT_MAX_FRONTIER];
   size_t frontier_count;
-  size_t next_node_idx;
+  zpsync_dht_node_s bootstraps[ZPSYNC_DHT_MAX_BOOTSTRAPS];
   size_t bootstrap_count;
+
+  zpsync_dht_visited_s visited[ZPSYNC_DHT_MAX_VISITED];
+  size_t visited_count;
+  size_t visited_head;
 
   zpsync_dht_responder_s responders[ZPSYNC_DHT_MAX_RESPONDERS];
   size_t responder_count;
@@ -212,7 +228,13 @@ typedef struct {
   size_t peer_count;
 
   uint16_t tx_seq;
+  uint64_t last_burst_ms;
   uint64_t last_requery_ms;
+
+  uint32_t queries_sent;
+  uint32_t replies_rx;
+  uint32_t announces_sent;
+  uint32_t best_prefix_bits;
 } zpsync_dht_ctx_s;
 
 int zpsync_dht_ctx_init(zpsync_dht_ctx_s *ctx, const uint8_t *secret,

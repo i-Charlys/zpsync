@@ -22,6 +22,8 @@ extern "C" {
 #define ZPSYNC_STUN_DEFAULT_PORT 3478U
 #define ZPSYNC_STUN_ALT_HOST "stun.l.google.com"
 #define ZPSYNC_STUN_ALT_PORT 19302U
+#define ZPSYNC_STUN_TERTIARY_HOST "stun1.l.google.com"
+#define ZPSYNC_STUN_TERTIARY_PORT 19302U
 
 typedef enum {
   ZPSYNC_NAT_UNKNOWN = 0,

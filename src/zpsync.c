@@ -1,7 +1,29 @@
 #include "zpsync.h"
 #include "zpsync_net.h"
 
+#include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
+
+static void zp_logf(const zpsync_config_s *cfg, const char *fmt, ...) {
+  if (cfg == NULL || cfg->log_cb == NULL) return;
+  char buf[256];
+  va_list ap;
+  va_start(ap, fmt);
+  (void)vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  buf[sizeof(buf) - 1U] = '\0';
+  cfg->log_cb(buf, cfg->log_user);
+}
+
+static const char *zp_nat_label(zpsync_nat_type_e nat) {
+  switch (nat) {
+    case ZPSYNC_NAT_OPEN_INTERNET: return "Open";
+    case ZPSYNC_NAT_CONE: return "Cone";
+    case ZPSYNC_NAT_SYMMETRIC: return "Symmetric";
+    default: return "Unknown";
+  }
+}
 
 #define ZPSYNC_LAN_MCAST_GROUP "239.255.77.77"
 #define ZPSYNC_LAN_MCAST_PORT 57777U
@@ -15,6 +37,8 @@ typedef struct {
   uint16_t port;
   bool is_local;
   bool sentinel_sent;
+  uint64_t discovered_ms;
+  uint16_t probe_delta;
 } zp_cand_s;
 
 #define ZP_MAX_CANDS 32U
@@ -58,32 +82,35 @@ static bool is_local_or_lan_ipv4(const uint8_t ip[4]) {
   return false;
 }
 
-static void add_cand(zp_cand_s *cands, size_t *count, const uint8_t ip[4],
+static bool add_cand(zp_cand_s *cands, size_t *count, const uint8_t ip[4],
                      uint16_t port, bool is_local, uint16_t self_bound_port,
                      const uint8_t self_lan_ip[4], const uint8_t *opt_self_pub_ip,
-                     uint16_t self_pub_port) {
-  if (*count >= ZP_MAX_CANDS || port == 0) return;
-  if (ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0) return;
+                     uint16_t self_pub_port, uint64_t now_ms) {
+  if (*count >= ZP_MAX_CANDS || port == 0) return false;
+  if (ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0) return false;
 
   bool ip_is_loop = (ip[0] == 127U && ip[1] == 0U && ip[2] == 0U && ip[3] == 1U);
   bool ip_is_self_lan = (memcmp(ip, self_lan_ip, 4) == 0);
-  if ((ip_is_loop || ip_is_self_lan) && port == self_bound_port) return;
+  if ((ip_is_loop || ip_is_self_lan) && port == self_bound_port) return false;
   if (opt_self_pub_ip != NULL && memcmp(ip, opt_self_pub_ip, 4) == 0 &&
       port == self_pub_port) {
-    return;
+    return false;
   }
 
   for (size_t i = 0; i < *count; ++i) {
     if (memcmp(cands[i].ip, ip, 4) == 0 && cands[i].port == port) {
       if (is_local) cands[i].is_local = true;
-      return;
+      return false;
     }
   }
   memcpy(cands[*count].ip, ip, 4);
   cands[*count].port = port;
   cands[*count].is_local = is_local;
   cands[*count].sentinel_sent = false;
+  cands[*count].discovered_ms = now_ms;
+  cands[*count].probe_delta = 0U;
   ++(*count);
+  return true;
 }
 
 static void send_lan_beacon(zpsync_sock_t disc_sock, const uint8_t key[ZPSYNC_KEY_BYTES],
@@ -279,13 +306,28 @@ int zpsync_connect(const zpsync_config_s *cfg, zpsync_result_s *out_res) {
   zpsync_sock_t disc_sock =
       zpsync_udp_open_lan_beacon(ZPSYNC_LAN_MCAST_PORT, ZPSYNC_LAN_MCAST_GROUP);
 
+  uint64_t t0 = zpsync_now_ms();
+  uint32_t total_ms = dht_ms > punch_ms ? dht_ms : punch_ms;
+  if (total_ms < 2000U) total_ms = 2000U;
+  uint64_t deadline = t0 + total_ms;
+  uint64_t lan_pre_end = t0 + 120ULL;
+  uint64_t next_beacon_tx = t0;
+  uint64_t next_punch_tx = t0;
+  uint64_t next_keepalive_tx = t0 + 15000ULL;
+  uint64_t next_log_tx = t0 + 3000ULL;
+  uint64_t first_syn_tx = 0;
+
+  uint8_t keepalive_stun_ip[16] = {0};
+  uint16_t keepalive_stun_port = 0U;
+  bool have_keepalive_stun = false;
+
   zp_cand_s cands[ZP_MAX_CANDS];
   size_t cand_count = 0;
   if (!used_preferred && local_port > 0) {
     /* Another peer on this host already owns local_port exclusively */
     static const uint8_t loop_v4[4] = {127, 0, 0, 1};
-    add_cand(cands, &cand_count, loop_v4, local_port, true, bound_port,
-             local_lan_ip, NULL, 0);
+    (void)add_cand(cands, &cand_count, loop_v4, local_port, true, bound_port,
+                   local_lan_ip, NULL, 0, t0);
   }
 
   zpsync_net_probe_s probe;
@@ -295,15 +337,6 @@ int zpsync_connect(const zpsync_config_s *cfg, zpsync_result_s *out_res) {
   dht_ctx.sock = ZPSYNC_INVALID_SOCK;
   bool wan_started = false;
   bool dht_active = false;
-
-  uint64_t t0 = zpsync_now_ms();
-  uint32_t total_ms = dht_ms > punch_ms ? dht_ms : punch_ms;
-  if (total_ms < 2000U) total_ms = 2000U;
-  uint64_t deadline = t0 + total_ms;
-  uint64_t lan_pre_end = t0 + 120ULL;
-  uint64_t next_beacon_tx = t0;
-  uint64_t next_punch_tx = t0;
-  uint64_t first_syn_tx = 0;
 
   bool sent_syn_ack = false;
   bool established = false;
@@ -323,6 +356,32 @@ int zpsync_connect(const zpsync_config_s *cfg, zpsync_result_s *out_res) {
       wan_started = true;
       if (!cfg->disable_dht) {
         (void)zpsync_probe_network_on_sock(sess_sock, bound_port, stun_ms, &probe);
+        if (probe.public_v4.valid) {
+          zp_logf(cfg, "STUN: local=%u -> public=%u.%u.%u.%u:%u (%s NAT, stride=%d, rtt=%ums)",
+                  (unsigned)bound_port,
+                  (unsigned)probe.public_v4.addr[0], (unsigned)probe.public_v4.addr[1],
+                  (unsigned)probe.public_v4.addr[2], (unsigned)probe.public_v4.addr[3],
+                  (unsigned)probe.public_v4.port, zp_nat_label(probe.nat_type),
+                  (int)probe.port_stride, (unsigned)probe.rtt_ms);
+        } else {
+          zp_logf(cfg, "STUN: no IPv4 response (local UDP=%u, ipv6=%u)",
+                  (unsigned)bound_port, (unsigned)probe.has_ipv6);
+        }
+
+        uint8_t stun_fam = 0;
+        if (zpsync_resolve_host(ZPSYNC_STUN_DEFAULT_HOST, 4, &stun_fam,
+                                keepalive_stun_ip) == 0 &&
+            stun_fam == 4) {
+          keepalive_stun_port = ZPSYNC_STUN_DEFAULT_PORT;
+          have_keepalive_stun = true;
+        } else if (zpsync_resolve_host(ZPSYNC_STUN_ALT_HOST, 4, &stun_fam,
+                                       keepalive_stun_ip) == 0 &&
+                   stun_fam == 4) {
+          keepalive_stun_port = ZPSYNC_STUN_ALT_PORT;
+          have_keepalive_stun = true;
+        }
+        next_keepalive_tx = now + 15000ULL;
+
         uint16_t announce_port =
             probe.public_v4.valid ? probe.public_v4.port : bound_port;
         const uint8_t *self_pub =
@@ -331,6 +390,14 @@ int zpsync_connect(const zpsync_config_s *cfg, zpsync_result_s *out_res) {
                                 announce_port, utc_s, self_pub,
                                 announce_port) == 0) {
           dht_active = true;
+          zp_logf(cfg, "DHT: crawling Mainline DHT (hash=%02x%02x%02x%02x announce=%u boots=%zu)",
+                  (unsigned)dht_ctx.info_hashes[1][0],
+                  (unsigned)dht_ctx.info_hashes[1][1],
+                  (unsigned)dht_ctx.info_hashes[1][2],
+                  (unsigned)dht_ctx.info_hashes[1][3],
+                  (unsigned)announce_port, dht_ctx.bootstrap_count);
+        } else {
+          zp_logf(cfg, "DHT: init failed (bootstrap DNS/socket unavailable)");
         }
       }
       now = zpsync_now_ms();
@@ -341,6 +408,19 @@ int zpsync_connect(const zpsync_config_s *cfg, zpsync_result_s *out_res) {
       next_beacon_tx = now + 200ULL;
     }
 
+    if (have_keepalive_stun && now >= next_keepalive_tx) {
+      uint8_t tx_id[12];
+      uint8_t sreq[ZPSYNC_STUN_HEADER_BYTES];
+      if (zpsync_random_bytes(tx_id, sizeof(tx_id)) != 0) {
+        memset(tx_id, 0x3C, sizeof(tx_id));
+      }
+      if (zpsync_stun_build_binding_request(tx_id, sreq, sizeof(sreq)) > 0) {
+        (void)zpsync_udp_sendto(sess_sock, 4, keepalive_stun_ip,
+                                keepalive_stun_port, sreq, sizeof(sreq));
+      }
+      next_keepalive_tx = now + 15000ULL;
+    }
+
     if (dht_active) {
       zpsync_dht_peer_s new_peers[16];
       int nnew = zpsync_dht_ctx_step(&dht_ctx, now, new_peers, 16);
@@ -349,15 +429,27 @@ int zpsync_connect(const zpsync_config_s *cfg, zpsync_result_s *out_res) {
                         memcmp(new_peers[p].ip, probe.public_v4.addr, 4) == 0;
         const uint8_t *spub = probe.public_v4.valid ? probe.public_v4.addr : NULL;
         uint16_t sport = probe.public_v4.valid ? probe.public_v4.port : bound_port;
-        add_cand(cands, &cand_count, new_peers[p].ip, new_peers[p].port,
-                 is_local_or_lan_ipv4(new_peers[p].ip), bound_port, local_lan_ip,
-                 spub, sport);
+        bool is_loc = is_local_or_lan_ipv4(new_peers[p].ip);
+        if (add_cand(cands, &cand_count, new_peers[p].ip, new_peers[p].port,
+                     is_loc, bound_port, local_lan_ip, spub, sport, now)) {
+          zp_logf(cfg, "DHT peer discovered: %u.%u.%u.%u:%u%s",
+                  (unsigned)new_peers[p].ip[0], (unsigned)new_peers[p].ip[1],
+                  (unsigned)new_peers[p].ip[2], (unsigned)new_peers[p].ip[3],
+                  (unsigned)new_peers[p].port, same_nat ? " (same WAN IP)" : "");
+        }
         if (same_nat) {
           /* Hairpin NAT fallback for peers behind the same router/host */
           static const uint8_t loop_v4[4] = {127, 0, 0, 1};
-          add_cand(cands, &cand_count, loop_v4, new_peers[p].port, true,
-                   bound_port, local_lan_ip, NULL, 0);
+          (void)add_cand(cands, &cand_count, loop_v4, new_peers[p].port, true,
+                         bound_port, local_lan_ip, NULL, 0, now);
         }
+      }
+      if (now >= next_log_tx) {
+        zp_logf(cfg, "DHT status: q=%u rx=%u ann=%u resp=%zu bits=%u peers=%zu",
+                (unsigned)dht_ctx.queries_sent, (unsigned)dht_ctx.replies_rx,
+                (unsigned)dht_ctx.announces_sent, dht_ctx.responder_count,
+                (unsigned)dht_ctx.best_prefix_bits, dht_ctx.peer_count);
+        next_log_tx = now + 3000ULL;
       }
     }
 
@@ -381,7 +473,7 @@ int zpsync_connect(const zpsync_config_s *cfg, zpsync_result_s *out_res) {
       }
     }
 
-    /* Punch all candidates + active peer every 40ms */
+    /* Punch all candidates + active peer every 40ms (plus ±1..32 neighborhood sweep after 1.5s) */
     if (now >= next_punch_tx) {
       if (sent_syn_ack && active_peer_port > 0) {
         (void)zpsync_hs_send(sess_sock, 4, active_peer_addr, active_peer_port,
@@ -393,6 +485,20 @@ int zpsync_connect(const zpsync_config_s *cfg, zpsync_result_s *out_res) {
           memcpy(a16, cands[i].ip, 4);
           (void)zpsync_hs_send(sess_sock, 4, a16, cands[i].port, key,
                                ZPSYNC_HS_TYPE_SYN, 0, local_nonce, eph_pub);
+          if (!cands[i].is_local && now >= cands[i].discovered_ms + 1500ULL) {
+            uint16_t d = (uint16_t)((cands[i].probe_delta % 32U) + 1U);
+            cands[i].probe_delta = (uint16_t)(cands[i].probe_delta + 1U);
+            if ((uint32_t)cands[i].port + d <= 65535U) {
+              (void)zpsync_hs_send(sess_sock, 4, a16,
+                                   (uint16_t)(cands[i].port + d), key,
+                                   ZPSYNC_HS_TYPE_SYN, 0, local_nonce, eph_pub);
+            }
+            if ((uint32_t)cands[i].port >= 1024U + d) {
+              (void)zpsync_hs_send(sess_sock, 4, a16,
+                                   (uint16_t)(cands[i].port - d), key,
+                                   ZPSYNC_HS_TYPE_SYN, 0, local_nonce, eph_pub);
+            }
+          }
         }
         if (cand_count > 0 && first_syn_tx == 0) {
           first_syn_tx = now;
@@ -451,13 +557,21 @@ int zpsync_connect(const zpsync_config_s *cfg, zpsync_result_s *out_res) {
               if (same_host) {
                 /* Same machine: stick strictly to 127.0.0.1 so both connected sockets match src/dst IP */
                 static const uint8_t loop_v4[4] = {127, 0, 0, 1};
-                add_cand(cands, &cand_count, loop_v4, announced_port, true,
-                         bound_port, local_lan_ip, NULL, 0);
+                if (add_cand(cands, &cand_count, loop_v4, announced_port, true,
+                             bound_port, local_lan_ip, NULL, 0, now2)) {
+                  zp_logf(cfg, "LAN peer discovered: 127.0.0.1:%u",
+                          (unsigned)announced_port);
+                }
               } else {
-                add_cand(cands, &cand_count, bip, announced_port, true, bound_port,
-                         local_lan_ip, spub, sport);
-                add_cand(cands, &cand_count, announced_lan, announced_port, true,
-                         bound_port, local_lan_ip, spub, sport);
+                if (add_cand(cands, &cand_count, bip, announced_port, true,
+                             bound_port, local_lan_ip, spub, sport, now2)) {
+                  zp_logf(cfg, "LAN peer discovered: %u.%u.%u.%u:%u",
+                          (unsigned)bip[0], (unsigned)bip[1],
+                          (unsigned)bip[2], (unsigned)bip[3],
+                          (unsigned)announced_port);
+                }
+                (void)add_cand(cands, &cand_count, announced_lan, announced_port,
+                               true, bound_port, local_lan_ip, spub, sport, now2);
               }
               next_punch_tx = 0; /* immediate SYN on newly discovered local peer */
             }
@@ -487,6 +601,11 @@ int zpsync_connect(const zpsync_config_s *cfg, zpsync_result_s *out_res) {
               if (session_id == 0) session_id = 1ULL;
 
               if (msg.msg_type == ZPSYNC_HS_TYPE_SYN) {
+                if (!sent_syn_ack) {
+                  zp_logf(cfg, "Handshake SYN received from %u.%u.%u.%u:%u",
+                          (unsigned)raddr[0], (unsigned)raddr[1],
+                          (unsigned)raddr[2], (unsigned)raddr[3], (unsigned)rport);
+                }
                 sent_syn_ack = true;
                 (void)zpsync_hs_send(sess_sock, 4, active_peer_addr,
                                      active_peer_port, key, ZPSYNC_HS_TYPE_SYN_ACK,

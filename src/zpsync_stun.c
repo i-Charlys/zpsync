@@ -237,15 +237,38 @@ int zpsync_probe_network_on_sock(zpsync_sock_t sock, uint16_t bound_port,
     return out_probe->has_ipv6 ? 0 : -1;
   }
 
-  uint32_t rtt1 = 0;
-  int rc1 = stun_query_on_sock(sock, ZPSYNC_STUN_DEFAULT_HOST, ZPSYNC_STUN_DEFAULT_PORT,
-                               timeout_ms, &out_probe->public_v4, &rtt1);
-  if (rc1 == 0) {
-    out_probe->rtt_ms = rtt1;
+  static const struct {
+    const char *host;
+    uint16_t port;
+  } STUN_SERVERS[3] = {
+      {ZPSYNC_STUN_DEFAULT_HOST, ZPSYNC_STUN_DEFAULT_PORT},
+      {ZPSYNC_STUN_ALT_HOST, ZPSYNC_STUN_ALT_PORT},
+      {ZPSYNC_STUN_TERTIARY_HOST, ZPSYNC_STUN_TERTIARY_PORT},
+  };
+
+  size_t pri_idx = 3U;
+  for (size_t i = 0; i < 3U; ++i) {
+    uint32_t rtt1 = 0;
+    if (stun_query_on_sock(sock, STUN_SERVERS[i].host, STUN_SERVERS[i].port,
+                           timeout_ms, &out_probe->public_v4, &rtt1) == 0) {
+      out_probe->rtt_ms = rtt1;
+      pri_idx = i;
+      break;
+    }
+  }
+  if (pri_idx < 3U) {
+    bool alt_ok = false;
     zpsync_mapped_addr_s alt;
-    memset(&alt, 0, sizeof(alt));
-    if (stun_query_on_sock(sock, ZPSYNC_STUN_ALT_HOST, ZPSYNC_STUN_ALT_PORT,
-                           timeout_ms, &alt, NULL) == 0) {
+    for (size_t i = 0; i < 3U; ++i) {
+      if (i == pri_idx) continue;
+      memset(&alt, 0, sizeof(alt));
+      if (stun_query_on_sock(sock, STUN_SERVERS[i].host, STUN_SERVERS[i].port,
+                             timeout_ms, &alt, NULL) == 0) {
+        alt_ok = true;
+        break;
+      }
+    }
+    if (alt_ok) {
       out_probe->port_stride = (int32_t)alt.port - (int32_t)out_probe->public_v4.port;
       if (alt.port != out_probe->public_v4.port) {
         out_probe->nat_type = ZPSYNC_NAT_SYMMETRIC;
