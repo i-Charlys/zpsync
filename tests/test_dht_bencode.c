@@ -107,9 +107,50 @@ static void test_krpc_encode_decode(void) {
   assert(put_len > 80);
 }
 
+static void test_bencode_edge_cases_and_announce_ex(void) {
+  int64_t val = 0;
+  zpsync_benc_reader_s r;
+
+  /* Reject negative zero "i-0e" and overflow "i99999999999999999999e" */
+  const char neg0[] = "i-0e";
+  zpsync_benc_reader_init(&r, (const uint8_t *)neg0, sizeof(neg0) - 1U);
+  assert(zpsync_benc_read_int(&r, &val) != 0);
+
+  const char ovf[] = "i99999999999999999999e";
+  zpsync_benc_reader_init(&r, (const uint8_t *)ovf, sizeof(ovf) - 1U);
+  assert(zpsync_benc_read_int(&r, &val) != 0);
+
+  const char ok_min[] = "i-9223372036854775808e";
+  zpsync_benc_reader_init(&r, (const uint8_t *)ok_min, sizeof(ok_min) - 1U);
+  assert(zpsync_benc_read_int(&r, &val) == 0 && val == (-9223372036854775807LL - 1LL));
+
+  /* announce_peer_ex with implied_port = 1 */
+  uint8_t self_id[20], info_hash[20], pkt[256];
+  memset(self_id, 0x11, 20);
+  memset(info_hash, 0x22, 20);
+  uint8_t tx[2] = {'z', 'p'};
+  int len = zpsync_dht_encode_announce_peer_ex(tx, self_id, info_hash, 51820U, 1U,
+                                               (const uint8_t *)"tok1", 4U, pkt,
+                                               sizeof(pkt));
+  assert(len > 20);
+  int found_implied = 0;
+  for (int i = 0; i + 17 <= len; ++i) {
+    if (memcmp(pkt + i, "12:implied_porti1e", 18) == 0) {
+      found_implied = 1;
+      break;
+    }
+  }
+  assert(found_implied == 1);
+
+  /* Invalid/empty secret must be rejected */
+  zpsync_dht_peer_s peers[4];
+  assert(zpsync_dht_rendezvous(NULL, 0, 51820U, 0ULL, 100U, peers, 4) < 0);
+}
+
 int main(void) {
   test_bencode_roundtrip();
   test_krpc_encode_decode();
+  test_bencode_edge_cases_and_announce_ex();
   printf("test_dht_bencode: PASS\n");
   return 0;
 }

@@ -12,6 +12,7 @@
 BOOLEAN NTAPI SystemFunction036(PVOID RandomBuffer, ULONG RandomBufferLength);
 #endif
 #else
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -419,18 +420,26 @@ int zpsync_random_bytes(uint8_t *buf, size_t len) {
   if (!SystemFunction036(buf, (ULONG)len)) return -1;
   return 0;
 #else
-  int fd = open("/dev/urandom", O_RDONLY);
-  if (fd < 0) return -1;
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+  static int g_urandom_fd = -1;
+  int fd = g_urandom_fd;
+  if (fd < 0) {
+    fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    g_urandom_fd = fd;
+  }
   size_t off = 0;
   while (off < len) {
     ssize_t n = read(fd, buf + off, len - off);
-    if (n <= 0) {
-      close(fd);
+    if (n < 0) {
+      if (errno == EINTR) continue;
       return -1;
     }
+    if (n == 0) return -1;
     off += (size_t)n;
   }
-  close(fd);
   return 0;
 #endif
 }

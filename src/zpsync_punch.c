@@ -105,6 +105,8 @@ static void finalize_pfs(const uint8_t base_key[ZPSYNC_KEY_BYTES],
                          const uint8_t eph_priv[ZPSYNC_X25519_BYTES],
                          const uint8_t remote_pub[ZPSYNC_X25519_BYTES],
                          uint64_t session_id, zpsync_punch_out_s *out) {
+  static const uint8_t bp[ZPSYNC_X25519_BYTES] = {9};
+  zpsync_x25519(out->local_eph_pub, eph_priv, bp);
   uint8_t shared[ZPSYNC_X25519_BYTES];
   if (zpsync_x25519_shared(eph_priv, remote_pub, shared) == 0 &&
       zpsync_derive_pfs_key(base_key, shared, session_id, out->pfs_key) == 0) {
@@ -138,6 +140,7 @@ void zpsync_punch_finalize_out(const uint8_t base_key[ZPSYNC_KEY_BYTES],
   out->local_port = local_port;
   out->peer_port = peer_port;
   out->session_id = session_id;
+  out->local_nonce = local_nonce;
   out->remote_nonce = remote_nonce;
   out->local_is_initiator = (local_nonce < remote_nonce) ? 1U : 0U;
   out->rtt_ms = rtt_ms > 0 ? rtt_ms : 1U;
@@ -204,18 +207,29 @@ static int run_single_socket_handshake(const uint8_t key[ZPSYNC_KEY_BYTES],
             (msg.msg_type == ZPSYNC_HS_TYPE_SYN ||
              msg.msg_type == ZPSYNC_HS_TYPE_SYN_ACK ||
              msg.msg_type == ZPSYNC_HS_TYPE_ACK)) {
+          uint64_t expected_sid = local_nonce ^ msg.peer_nonce;
+          if (expected_sid == 0) expected_sid = 1ULL;
+          if ((msg.msg_type == ZPSYNC_HS_TYPE_SYN_ACK ||
+               msg.msg_type == ZPSYNC_HS_TYPE_ACK) &&
+              msg.session_id != expected_sid) {
+            continue;
+          }
+          if (msg.msg_type == ZPSYNC_HS_TYPE_ACK && !sent_syn_ack) {
+            continue;
+          }
           memcpy(actual_peer_addr, r_addr, 16);
           actual_peer_port = r_port;
           remote_nonce = msg.peer_nonce;
           memcpy(remote_eph_pub, msg.ephemeral_pub, ZPSYNC_X25519_BYTES);
-          session_id = local_nonce ^ remote_nonce;
-          if (session_id == 0) session_id = 1ULL;
+          session_id = expected_sid;
 
           if (msg.msg_type == ZPSYNC_HS_TYPE_SYN) {
             sent_syn_ack = true;
             send_hs(sock, family, actual_peer_addr, actual_peer_port, key,
                     ZPSYNC_HS_TYPE_SYN_ACK, session_id, local_nonce, eph_pub);
           } else if (msg.msg_type == ZPSYNC_HS_TYPE_SYN_ACK) {
+            send_hs(sock, family, actual_peer_addr, actual_peer_port, key,
+                    ZPSYNC_HS_TYPE_ACK, session_id, local_nonce, eph_pub);
             send_hs(sock, family, actual_peer_addr, actual_peer_port, key,
                     ZPSYNC_HS_TYPE_ACK, session_id, local_nonce, eph_pub);
             send_hs(sock, family, actual_peer_addr, actual_peer_port, key,
@@ -245,6 +259,7 @@ static int run_single_socket_handshake(const uint8_t key[ZPSYNC_KEY_BYTES],
   out->local_port = bound_port;
   out->peer_port = actual_peer_port;
   out->session_id = session_id;
+  out->local_nonce = local_nonce;
   out->remote_nonce = remote_nonce;
   out->local_is_initiator = (local_nonce < remote_nonce) ? 1U : 0U;
   uint64_t rtt = (first_syn_tx > 0) ? (zpsync_now_ms() - first_syn_tx) : 1ULL;
@@ -321,7 +336,7 @@ int zpsync_punch_race_v6_v4(const uint8_t key[ZPSYNC_KEY_BYTES],
 
   uint64_t t0 = zpsync_now_ms();
   uint64_t deadline = t0 + (timeout_ms > 0 ? timeout_ms : 2500U);
-  uint64_t v4_start_at = t0 + 80U; /* Happy-Eyeballs 80ms head-start for IPv6 */
+  uint64_t v4_start_at = (s6 == ZPSYNC_INVALID_SOCK) ? t0 : (t0 + 80U);
   uint64_t next_tx_v6 = t0, next_tx_v4 = v4_start_at;
 
   uint8_t v4_addr16[16] = {0};
@@ -396,6 +411,15 @@ int zpsync_punch_race_v6_v4(const uint8_t key[ZPSYNC_KEY_BYTES],
               msg.peer_nonce != local_nonce) {
             uint64_t sid = local_nonce ^ msg.peer_nonce;
             if (sid == 0) sid = 1ULL;
+            if ((msg.msg_type == ZPSYNC_HS_TYPE_SYN_ACK ||
+                 msg.msg_type == ZPSYNC_HS_TYPE_ACK) &&
+                msg.session_id != sid) {
+              continue;
+            }
+            bool sa_sent = (sock_map[i] == 0) ? sent_syn_ack_v6 : sent_syn_ack_v4;
+            if (msg.msg_type == ZPSYNC_HS_TYPE_ACK && !sa_sent) {
+              continue;
+            }
             uint8_t fam = (sock_map[i] == 0) ? 6 : 4;
             if (msg.msg_type == ZPSYNC_HS_TYPE_SYN) {
               if (sock_map[i] == 0) sent_syn_ack_v6 = true;
@@ -406,6 +430,8 @@ int zpsync_punch_race_v6_v4(const uint8_t key[ZPSYNC_KEY_BYTES],
             } else if (msg.msg_type == ZPSYNC_HS_TYPE_SYN_ACK ||
                        msg.msg_type == ZPSYNC_HS_TYPE_ACK) {
               if (msg.msg_type == ZPSYNC_HS_TYPE_SYN_ACK) {
+                send_hs(socks[i], fam, r_addr, r_port, key, ZPSYNC_HS_TYPE_ACK, sid,
+                        local_nonce, eph_pub);
                 send_hs(socks[i], fam, r_addr, r_port, key, ZPSYNC_HS_TYPE_ACK, sid,
                         local_nonce, eph_pub);
               }
@@ -529,12 +555,16 @@ int zpsync_punch_ipv4_birthday(const uint8_t *secret, size_t secret_len,
   uint64_t winner_session_id = 0;
   uint64_t winner_remote_nonce = 0;
   uint8_t winner_rpub[ZPSYNC_X25519_BYTES] = {0};
+  uint8_t sent_sa[ZPSYNC_BIRTHDAY_MAX_SOCKETS];
+  memset(sent_sa, 0, sizeof(sent_sa));
 
   while (zpsync_now_ms() < deadline && winner_idx == (size_t)-1) {
-    /* Coprime modulo dispersion: step by 17 across target ports */
+    /* Full-coverage coprime dispersion hitting both odd and even target_ports[] */
+    size_t step = (opened % 17U != 0U) ? 17U : 19U;
     for (int b = 0; b < 32; ++b) {
+      size_t round = spray_cursor / opened;
       size_t idx = spray_cursor % opened;
-      size_t p_idx = (spray_cursor * 17U + (size_t)b) % opened;
+      size_t p_idx = (idx * step + round * 7U) % opened;
       send_hs(socks[idx], 4, peer_addr16, target_ports[p_idx], key,
               ZPSYNC_HS_TYPE_SYN, 0, local_nonce, eph_pub);
       ++spray_cursor;
@@ -542,37 +572,50 @@ int zpsync_punch_ipv4_birthday(const uint8_t *secret, size_t secret_len,
 
     uint8_t ready_bmap[(ZPSYNC_BIRTHDAY_MAX_SOCKETS + 7U) / 8U];
     if (zpsync_poll_readable(socks, opened, 15U, ready_bmap) > 0) {
-      for (size_t i = 0; i < opened; ++i) {
+      for (size_t i = 0; i < opened && winner_idx == (size_t)-1; ++i) {
         if ((ready_bmap[i >> 3] & (1U << (i & 7U))) == 0) continue;
-        uint8_t rx[256];
-        uint8_t r_fam = 0;
-        uint8_t r_addr[16];
-        uint16_t r_port = 0;
-        int n = zpsync_udp_recvfrom(socks[i], &r_fam, r_addr, &r_port, rx, sizeof(rx));
-        zpsync_hs_msg_s msg;
-        if (n == (int)ZPSYNC_HS_WIRE_BYTES &&
-            zpsync_hs_open(key, rx, (size_t)n, &msg) == 0 &&
-            msg.peer_nonce != local_nonce) {
-          uint64_t sid = local_nonce ^ msg.peer_nonce;
-          if (sid == 0) sid = 1ULL;
-          if (msg.msg_type == ZPSYNC_HS_TYPE_SYN) {
-            send_hs(socks[i], 4, r_addr, r_port, key, ZPSYNC_HS_TYPE_SYN_ACK, sid,
-                    local_nonce, eph_pub);
-          } else if (msg.msg_type == ZPSYNC_HS_TYPE_SYN_ACK) {
-            send_hs(socks[i], 4, r_addr, r_port, key, ZPSYNC_HS_TYPE_ACK, sid,
-                    local_nonce, eph_pub);
-            send_hs(socks[i], 4, r_addr, r_port, key, ZPSYNC_HS_TYPE_ACK, sid,
-                    local_nonce, eph_pub);
-          }
-          if (msg.msg_type == ZPSYNC_HS_TYPE_SYN_ACK ||
-              msg.msg_type == ZPSYNC_HS_TYPE_ACK) {
-            winner_idx = i;
-            winner_peer_port = r_port;
-            memcpy(winner_peer_addr, r_addr, 16);
-            winner_session_id = sid;
-            winner_remote_nonce = msg.peer_nonce;
-            memcpy(winner_rpub, msg.ephemeral_pub, ZPSYNC_X25519_BYTES);
-            break;
+        for (int drain = 0; drain < 16 && winner_idx == (size_t)-1; ++drain) {
+          uint8_t rx[256];
+          uint8_t r_fam = 0;
+          uint8_t r_addr[16];
+          uint16_t r_port = 0;
+          int n = zpsync_udp_recvfrom(socks[i], &r_fam, r_addr, &r_port, rx, sizeof(rx));
+          if (n < 0) break;
+          zpsync_hs_msg_s msg;
+          if (n == (int)ZPSYNC_HS_WIRE_BYTES &&
+              zpsync_hs_open(key, rx, (size_t)n, &msg) == 0 &&
+              msg.peer_nonce != local_nonce) {
+            uint64_t sid = local_nonce ^ msg.peer_nonce;
+            if (sid == 0) sid = 1ULL;
+            if ((msg.msg_type == ZPSYNC_HS_TYPE_SYN_ACK ||
+                 msg.msg_type == ZPSYNC_HS_TYPE_ACK) &&
+                msg.session_id != sid) {
+              continue;
+            }
+            if (msg.msg_type == ZPSYNC_HS_TYPE_ACK && !sent_sa[i]) {
+              continue;
+            }
+            if (msg.msg_type == ZPSYNC_HS_TYPE_SYN) {
+              sent_sa[i] = 1U;
+              send_hs(socks[i], 4, r_addr, r_port, key, ZPSYNC_HS_TYPE_SYN_ACK, sid,
+                      local_nonce, eph_pub);
+            } else if (msg.msg_type == ZPSYNC_HS_TYPE_SYN_ACK) {
+              send_hs(socks[i], 4, r_addr, r_port, key, ZPSYNC_HS_TYPE_ACK, sid,
+                      local_nonce, eph_pub);
+              send_hs(socks[i], 4, r_addr, r_port, key, ZPSYNC_HS_TYPE_ACK, sid,
+                      local_nonce, eph_pub);
+              send_hs(socks[i], 4, r_addr, r_port, key, ZPSYNC_HS_TYPE_ACK, sid,
+                      local_nonce, eph_pub);
+            }
+            if (msg.msg_type == ZPSYNC_HS_TYPE_SYN_ACK ||
+                msg.msg_type == ZPSYNC_HS_TYPE_ACK) {
+              winner_idx = i;
+              winner_peer_port = r_port;
+              memcpy(winner_peer_addr, r_addr, 16);
+              winner_session_id = sid;
+              winner_remote_nonce = msg.peer_nonce;
+              memcpy(winner_rpub, msg.ephemeral_pub, ZPSYNC_X25519_BYTES);
+            }
           }
         }
       }
@@ -600,6 +643,7 @@ int zpsync_punch_ipv4_birthday(const uint8_t *secret, size_t secret_len,
   out->local_port = local_ports[winner_idx];
   out->peer_port = winner_peer_port;
   out->session_id = winner_session_id;
+  out->local_nonce = local_nonce;
   out->remote_nonce = winner_remote_nonce;
   out->local_is_initiator = (local_nonce < winner_remote_nonce) ? 1U : 0U;
   uint64_t rtt = zpsync_now_ms() - t0;

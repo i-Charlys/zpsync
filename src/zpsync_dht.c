@@ -1,6 +1,7 @@
 #include "zpsync_dht.h"
 #include "zpsync_net.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -107,14 +108,24 @@ int zpsync_benc_read_int(zpsync_benc_reader_s *r, int64_t *out_val) {
     ++p;
   }
   if (p >= r->len || r->buf[p] < '0' || r->buf[p] > '9') return -1;
+  /* Reject leading zero unless "0" and reject "-0" per Bencode spec */
+  if (r->buf[p] == '0' && p + 1U < r->len && r->buf[p + 1U] != 'e') return -1;
+  if (neg && r->buf[p] == '0') return -1;
+  uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
   uint64_t acc = 0;
   while (p < r->len && r->buf[p] >= '0' && r->buf[p] <= '9') {
-    acc = acc * 10ULL + (uint64_t)(r->buf[p] - '0');
+    uint64_t d = (uint64_t)(r->buf[p] - '0');
+    if (acc > (limit - d) / 10ULL) return -1;
+    acc = acc * 10ULL + d;
     ++p;
   }
   if (p >= r->len || r->buf[p] != 'e') return -1;
   r->pos = p + 1;
-  *out_val = neg ? -(int64_t)acc : (int64_t)acc;
+  if (neg && acc == ((uint64_t)INT64_MAX + 1ULL)) {
+    *out_val = INT64_MIN;
+  } else {
+    *out_val = neg ? -(int64_t)acc : (int64_t)acc;
+  }
   return 0;
 }
 
@@ -140,8 +151,8 @@ int zpsync_benc_read_bytes(zpsync_benc_reader_s *r, const uint8_t **out_ptr,
   return 0;
 }
 
-int zpsync_benc_skip(zpsync_benc_reader_s *r) {
-  if (r == NULL || r->pos >= r->len) return -1;
+static int benc_skip_depth(zpsync_benc_reader_s *r, int depth) {
+  if (r == NULL || r->pos >= r->len || depth > 32) return -1;
   uint8_t c = r->buf[r->pos];
   if (c == 'i') {
     int64_t dummy = 0;
@@ -155,13 +166,17 @@ int zpsync_benc_skip(zpsync_benc_reader_s *r) {
   if (c == 'l' || c == 'd') {
     ++r->pos;
     while (r->pos < r->len && r->buf[r->pos] != 'e') {
-      if (zpsync_benc_skip(r) != 0) return -1;
+      if (benc_skip_depth(r, depth + 1) != 0) return -1;
     }
     if (r->pos >= r->len || r->buf[r->pos] != 'e') return -1;
     ++r->pos;
     return 0;
   }
   return -1;
+}
+
+int zpsync_benc_skip(zpsync_benc_reader_s *r) {
+  return benc_skip_depth(r, 0);
 }
 
 /* ── KRPC Encoders ──────────────────────────────────────────────────────── */
@@ -235,12 +250,12 @@ int zpsync_dht_encode_get_peers(const uint8_t tx_id[2],
   return w.err == 0 ? (int)w.len : -1;
 }
 
-int zpsync_dht_encode_announce_peer(const uint8_t tx_id[2],
-                                    const uint8_t self_id[ZPSYNC_DHT_NODE_ID_BYTES],
-                                    const uint8_t info_hash[ZPSYNC_DHT_NODE_ID_BYTES],
-                                    uint16_t port, const uint8_t *token,
-                                    size_t token_len, uint8_t *out_buf,
-                                    size_t max_len) {
+int zpsync_dht_encode_announce_peer_ex(const uint8_t tx_id[2],
+                                       const uint8_t self_id[ZPSYNC_DHT_NODE_ID_BYTES],
+                                       const uint8_t info_hash[ZPSYNC_DHT_NODE_ID_BYTES],
+                                       uint16_t port, bool implied_port,
+                                       const uint8_t *token, size_t token_len,
+                                       uint8_t *out_buf, size_t max_len) {
   if (token == NULL || token_len == 0) return -1;
   zpsync_benc_writer_s w;
   zpsync_benc_writer_init(&w, out_buf, max_len);
@@ -250,7 +265,7 @@ int zpsync_dht_encode_announce_peer(const uint8_t tx_id[2],
   zpsync_benc_write_str(&w, "id");
   zpsync_benc_write_bytes(&w, self_id, ZPSYNC_DHT_NODE_ID_BYTES);
   zpsync_benc_write_str(&w, "implied_port");
-  zpsync_benc_write_int(&w, port == 0 ? 1 : 0);
+  zpsync_benc_write_int(&w, (implied_port || port == 0) ? 1 : 0);
   zpsync_benc_write_str(&w, "info_hash");
   zpsync_benc_write_bytes(&w, info_hash, ZPSYNC_DHT_NODE_ID_BYTES);
   zpsync_benc_write_str(&w, "port");
@@ -266,6 +281,17 @@ int zpsync_dht_encode_announce_peer(const uint8_t tx_id[2],
   zpsync_benc_write_str(&w, "q");
   zpsync_benc_end(&w);
   return w.err == 0 ? (int)w.len : -1;
+}
+
+int zpsync_dht_encode_announce_peer(const uint8_t tx_id[2],
+                                    const uint8_t self_id[ZPSYNC_DHT_NODE_ID_BYTES],
+                                    const uint8_t info_hash[ZPSYNC_DHT_NODE_ID_BYTES],
+                                    uint16_t port, const uint8_t *token,
+                                    size_t token_len, uint8_t *out_buf,
+                                    size_t max_len) {
+  return zpsync_dht_encode_announce_peer_ex(tx_id, self_id, info_hash, port,
+                                            port == 0, token, token_len,
+                                            out_buf, max_len);
 }
 
 int zpsync_dht_encode_bep44_get(const uint8_t tx_id[2],
@@ -509,15 +535,50 @@ static void mark_visited(zpsync_dht_ctx_s *ctx, const uint8_t ip[4],
   }
 }
 
+static bool is_valid_public_ipv4(const uint8_t ip[4]) {
+  if (ip[0] == 0U || ip[0] == 10U || ip[0] == 127U) return false;
+  if (ip[0] == 100U && (ip[1] & 0xC0U) == 64U) return false; /* CGNAT 100.64/10 */
+  if (ip[0] == 169U && ip[1] == 254U) return false;
+  if (ip[0] == 172U && ip[1] >= 16U && ip[1] <= 31U) return false;
+  if (ip[0] == 192U && ip[1] == 168U) return false;
+  if (ip[0] >= 224U) return false; /* multicast + reserved */
+  return true;
+}
+
+static bool is_bootstrap_ip(const zpsync_dht_ctx_s *ctx, const uint8_t ip[4],
+                            uint16_t port) {
+  for (size_t i = 0; i < ctx->bootstrap_count; ++i) {
+    if (ctx->bootstraps[i].port == port &&
+        memcmp(ctx->bootstraps[i].ip, ip, 4) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static void insert_frontier_node(zpsync_dht_ctx_s *ctx, const uint8_t target[20],
-                                 const zpsync_dht_node_s *cand) {
-  if (cand->port == 0 || is_visited(ctx, cand->ip, cand->port)) return;
+                                 const zpsync_dht_node_s *cand,
+                                 bool check_sybil) {
+  if (cand->port == 0 || !is_valid_public_ipv4(cand->ip) ||
+      is_visited(ctx, cand->ip, cand->port)) {
+    return;
+  }
+  if (check_sybil && zpsync_dht_common_prefix_bits(target, cand->id) > 36U) {
+    ++ctx->sybils_filtered;
+    return;
+  }
+  size_t subnet_cnt = 0;
   for (size_t i = 0; i < ctx->frontier_count; ++i) {
     if (ctx->frontier[i].port == cand->port &&
         memcmp(ctx->frontier[i].ip, cand->ip, 4) == 0) {
       return;
     }
+    if (memcmp(ctx->frontier[i].ip, cand->ip, 3) == 0) {
+      ++subnet_cnt;
+    }
   }
+  if (subnet_cnt >= 2U) return;
+
   size_t pos = ctx->frontier_count;
   while (pos > 0 &&
          zpsync_dht_xor_cmp(target, cand->id, ctx->frontier[pos - 1U].id) < 0) {
@@ -537,36 +598,65 @@ static void insert_frontier_node(zpsync_dht_ctx_s *ctx, const uint8_t target[20]
 static void seed_bootstraps(zpsync_dht_ctx_s *ctx) {
   const uint8_t *target = ctx->info_hashes[ctx->active_target_idx];
   for (size_t i = 0; i < ctx->bootstrap_count; ++i) {
-    insert_frontier_node(ctx, target, &ctx->bootstraps[i]);
+    insert_frontier_node(ctx, target, &ctx->bootstraps[i], false);
   }
 }
 
-static void add_unique_peer(zpsync_dht_peer_s *peers, size_t *count, size_t max_peers,
+static bool add_unique_peer(zpsync_dht_peer_s *peers, size_t *count, size_t max_peers,
                             const zpsync_dht_peer_s *cand) {
-  if (*count >= max_peers || cand->port == 0) return;
+  if (cand->port == 0 || !is_valid_public_ipv4(cand->ip)) return false;
   for (size_t i = 0; i < *count; ++i) {
     if (memcmp(peers[i].ip, cand->ip, 4) == 0 && peers[i].port == cand->port) {
-      return;
+      return false;
     }
   }
+  if (*count >= max_peers) {
+    /* LRU ring eviction: drop oldest peer so late-arriving real peers aren't starved */
+    if (max_peers > 1U) {
+      memmove(&peers[0], &peers[1], (max_peers - 1U) * sizeof(peers[0]));
+    }
+    peers[max_peers - 1U] = *cand;
+    return true;
+  }
   peers[(*count)++] = *cand;
+  return true;
 }
 
 static zpsync_dht_responder_s *insert_sorted_responder(
     zpsync_dht_ctx_s *ctx, const uint8_t target[ZPSYNC_DHT_NODE_ID_BYTES],
     const uint8_t node_id[ZPSYNC_DHT_NODE_ID_BYTES], const uint8_t ip[4],
     uint16_t port, const uint8_t *token, size_t token_len, uint64_t now_ms) {
-  if (token_len == 0 || port == 0) return NULL;
+  if (token_len == 0 || port == 0 || !is_valid_public_ipv4(ip)) return NULL;
+  if (!is_bootstrap_ip(ctx, ip, port) &&
+      zpsync_dht_common_prefix_bits(target, node_id) > 36U) {
+    ++ctx->sybils_filtered;
+    return NULL;
+  }
+  uint8_t prev_announced = 0U;
+  uint64_t prev_ann_ms = 0ULL;
+  size_t existing_idx = (size_t)-1;
+  size_t subnet_cnt = 0;
   for (size_t i = 0; i < ctx->responder_count; ++i) {
     if (memcmp(ctx->responders[i].ip, ip, 4) == 0 &&
         ctx->responders[i].port == port) {
-      memcpy(ctx->responders[i].node_id, node_id, ZPSYNC_DHT_NODE_ID_BYTES);
-      memcpy(ctx->responders[i].token, token, token_len);
-      ctx->responders[i].token_len = token_len;
-      ctx->responders[i].last_query_ms = now_ms;
-      return &ctx->responders[i];
+      existing_idx = i;
+      prev_announced = ctx->responders[i].announced;
+      prev_ann_ms = ctx->responders[i].last_announce_ms;
+    } else if (memcmp(ctx->responders[i].ip, ip, 3) == 0) {
+      ++subnet_cnt;
     }
   }
+  if (existing_idx != (size_t)-1) {
+    /* Remove and re-insert sorted so updated node_id keeps invariant */
+    if (existing_idx + 1U < ctx->responder_count) {
+      memmove(&ctx->responders[existing_idx], &ctx->responders[existing_idx + 1U],
+              (ctx->responder_count - existing_idx - 1U) * sizeof(ctx->responders[0]));
+    }
+    --ctx->responder_count;
+  } else if (subnet_cnt >= 2U) {
+    return NULL;
+  }
+
   size_t pos = ctx->responder_count;
   while (pos > 0 &&
          zpsync_dht_xor_cmp(target, node_id,
@@ -586,6 +676,8 @@ static zpsync_dht_responder_s *insert_sorted_responder(
   ctx->responders[pos].port = port;
   memcpy(ctx->responders[pos].token, token, token_len);
   ctx->responders[pos].token_len = token_len;
+  ctx->responders[pos].announced = prev_announced;
+  ctx->responders[pos].last_announce_ms = prev_ann_ms;
   ctx->responders[pos].last_query_ms = now_ms;
   ctx->responder_count = new_cnt;
   return &ctx->responders[pos];
@@ -612,13 +704,14 @@ static void send_announce_one(zpsync_dht_ctx_s *ctx,
                               zpsync_dht_responder_s *resp, size_t hash_idx,
                               uint64_t now_ms) {
   if (ctx->local_announce_port == 0 || resp->token_len == 0) return;
+  bool use_implied = (ctx->owns_sock == 0);
   uint8_t apkt[256];
   uint8_t tx_id[2] = {(uint8_t)('a' + hash_idx),
                       (uint8_t)(ctx->tx_seq & 0xFFU)};
   ++ctx->tx_seq;
-  int alen = zpsync_dht_encode_announce_peer(
+  int alen = zpsync_dht_encode_announce_peer_ex(
       tx_id, ctx->self_id, ctx->info_hashes[hash_idx], ctx->local_announce_port,
-      resp->token, resp->token_len, apkt, sizeof(apkt));
+      use_implied, resp->token, resp->token_len, apkt, sizeof(apkt));
   if (alen > 0) {
     uint8_t addr16[16] = {0};
     memcpy(addr16, resp->ip, 4);
@@ -631,13 +724,15 @@ static void send_announce_one(zpsync_dht_ctx_s *ctx,
   }
 }
 
-int zpsync_dht_ctx_init(zpsync_dht_ctx_s *ctx, const uint8_t *secret,
-                        size_t secret_len, uint16_t local_announce_port,
-                        uint64_t utc_now_s, const uint8_t *opt_self_ip,
-                        uint16_t opt_self_port) {
+static int dht_init_common(zpsync_dht_ctx_s *ctx, zpsync_sock_t shared_sock,
+                           bool take_ownership, const uint8_t *secret,
+                           size_t secret_len, uint16_t local_announce_port,
+                           uint64_t utc_now_s, const uint8_t *opt_self_ip,
+                           uint16_t opt_self_port) {
   if (ctx == NULL || secret == NULL || secret_len == 0) return -1;
   memset(ctx, 0, sizeof(*ctx));
   ctx->sock = ZPSYNC_INVALID_SOCK;
+  ctx->owns_sock = take_ownership ? 1U : 0U;
   ctx->active_target_idx = 1U;
   ctx->local_announce_port = local_announce_port;
   ctx->utc_now_s = utc_now_s;
@@ -650,7 +745,9 @@ int zpsync_dht_ctx_init(zpsync_dht_ctx_s *ctx, const uint8_t *secret,
   }
 
   if (zpsync_random_bytes(ctx->self_id, sizeof(ctx->self_id)) != 0) {
-    zpsync_sha1(secret, secret_len, ctx->self_id);
+    /* Fallback to time/stack entropy — NEVER publish SHA1(secret) */
+    uint64_t ent[2] = {zpsync_now_ms(), (uint64_t)(uintptr_t)ctx ^ utc_now_s};
+    zpsync_sha1((const uint8_t *)ent, sizeof(ent), ctx->self_id);
   }
 
   uint64_t hour = utc_now_s / 3600ULL;
@@ -660,8 +757,13 @@ int zpsync_dht_ctx_init(zpsync_dht_ctx_s *ctx, const uint8_t *secret,
   zpsync_derive_dht_node_id(secret, secret_len, hour + 1ULL,
                             ctx->info_hashes[2]);
 
-  ctx->sock = zpsync_udp_open(4, 0, false, true, NULL);
-  if (ctx->sock == ZPSYNC_INVALID_SOCK) return -1;
+  if (take_ownership) {
+    ctx->sock = zpsync_udp_open(4, 0, false, true, NULL);
+    if (ctx->sock == ZPSYNC_INVALID_SOCK) return -1;
+  } else {
+    if (shared_sock == ZPSYNC_INVALID_SOCK) return -1;
+    ctx->sock = shared_sock;
+  }
 
   const uint8_t *target = ctx->info_hashes[ctx->active_target_idx];
   for (size_t i = 0; i < sizeof(DHT_BOOTSTRAPS) / sizeof(DHT_BOOTSTRAPS[0]); ++i) {
@@ -680,20 +782,117 @@ int zpsync_dht_ctx_init(zpsync_dht_ctx_s *ctx, const uint8_t *secret,
     }
   }
   if (ctx->bootstrap_count == 0) {
-    zpsync_sock_close(ctx->sock);
+    if (ctx->owns_sock) zpsync_sock_close(ctx->sock);
     ctx->sock = ZPSYNC_INVALID_SOCK;
     return -1;
   }
+  ctx->last_reply_ms = zpsync_now_ms();
   seed_bootstraps(ctx);
   return 0;
+}
+
+int zpsync_dht_ctx_init(zpsync_dht_ctx_s *ctx, const uint8_t *secret,
+                        size_t secret_len, uint16_t local_announce_port,
+                        uint64_t utc_now_s, const uint8_t *opt_self_ip,
+                        uint16_t opt_self_port) {
+  return dht_init_common(ctx, ZPSYNC_INVALID_SOCK, true, secret, secret_len,
+                         local_announce_port, utc_now_s, opt_self_ip,
+                         opt_self_port);
+}
+
+int zpsync_dht_ctx_init_on_sock(zpsync_dht_ctx_s *ctx, zpsync_sock_t shared_sock,
+                                const uint8_t *secret, size_t secret_len,
+                                uint16_t local_announce_port, uint64_t utc_now_s,
+                                const uint8_t *opt_self_ip,
+                                uint16_t opt_self_port) {
+  return dht_init_common(ctx, shared_sock, false, secret, secret_len,
+                         local_announce_port, utc_now_s, opt_self_ip,
+                         opt_self_port);
+}
+
+int zpsync_dht_feed_packet(zpsync_dht_ctx_s *ctx, const uint8_t src_ip[4],
+                           uint16_t src_port, const uint8_t *pkt, size_t pkt_len,
+                           uint64_t now_ms, zpsync_dht_peer_s *out_new_peers,
+                           size_t max_new_peers) {
+  if (ctx == NULL || pkt == NULL || pkt_len < 2U) return 0;
+  zpsync_dht_reply_s rep;
+  if (zpsync_dht_decode_reply(pkt, pkt_len, &rep) != 0) return 0;
+
+  ++ctx->replies_rx;
+  ctx->last_reply_ms = now_ms;
+
+  const size_t tidx = ctx->active_target_idx;
+  const uint8_t *target = ctx->info_hashes[tidx];
+  size_t new_count = 0;
+
+  for (size_t p = 0; p < rep.peer_count; ++p) {
+    const zpsync_dht_peer_s *cand = &rep.peers[p];
+    if (ctx->has_self_filter &&
+        memcmp(cand->ip, ctx->self_public_ip, 4) == 0 &&
+        cand->port == ctx->self_public_port) {
+      continue;
+    }
+    if (add_unique_peer(ctx->peers, &ctx->peer_count, ZPSYNC_DHT_MAX_PEERS, cand) &&
+        out_new_peers != NULL && new_count < max_new_peers) {
+      out_new_peers[new_count++] = *cand;
+    }
+  }
+
+  /* Ignore routing updates whose tx_id belongs to a rotated target hash */
+  bool same_target = (rep.tx_id_len >= 1U &&
+                      (rep.tx_id[0] == (uint8_t)('0' + tidx) ||
+                       rep.tx_id[0] == (uint8_t)('a' + tidx)));
+  if (same_target) {
+    for (size_t k = 0; k < rep.node_count; ++k) {
+      insert_frontier_node(ctx, target, &rep.nodes[k], true);
+    }
+    if (rep.has_sender_id && rep.token_len > 0) {
+      (void)insert_sorted_responder(ctx, target, rep.sender_id, src_ip, src_port,
+                                    rep.token, rep.token_len, now_ms);
+    }
+    if (ctx->responder_count > 0) {
+      ctx->best_prefix_bits =
+          zpsync_dht_common_prefix_bits(target, ctx->responders[0].node_id);
+      size_t top_k = ctx->responder_count < 8U ? ctx->responder_count : 8U;
+      for (size_t i = 0; i < top_k; ++i) {
+        if (!ctx->responders[i].announced) {
+          send_announce_one(ctx, &ctx->responders[i], tidx, now_ms);
+        }
+      }
+    }
+  }
+  return (int)new_count;
 }
 
 int zpsync_dht_ctx_step(zpsync_dht_ctx_s *ctx, uint64_t now_ms,
                         zpsync_dht_peer_s *out_new_peers, size_t max_new_peers) {
   if (ctx == NULL || ctx->sock == ZPSYNC_INVALID_SOCK) return -1;
 
+  /* Near UTC hour boundary (+-5 min), alternate target between H and H-1/H+1 every 6s */
+  uint64_t in_hour_s = ctx->utc_now_s % 3600ULL;
+  if (ctx->peer_count == 0 && (in_hour_s < 300ULL || in_hour_s >= 3300ULL)) {
+    if (ctx->last_target_switch_ms == 0) {
+      ctx->last_target_switch_ms = now_ms;
+    } else if (now_ms >= ctx->last_target_switch_ms + 6000ULL) {
+      ctx->last_target_switch_ms = now_ms;
+      uint8_t adj = (in_hour_s < 300ULL) ? 0U : 2U;
+      ctx->active_target_idx = (ctx->active_target_idx == 1U) ? adj : 1U;
+      ctx->frontier_count = 0;
+      ctx->responder_count = 0;
+      ctx->visited_count = 0;
+      ctx->visited_head = 0;
+      ctx->best_prefix_bits = 0;
+      const uint8_t *ntarget = ctx->info_hashes[ctx->active_target_idx];
+      for (size_t i = 0; i < ctx->bootstrap_count; ++i) {
+        for (size_t b = 0; b < ZPSYNC_DHT_NODE_ID_BYTES; ++b) {
+          ctx->bootstraps[i].id[b] = (uint8_t)(ntarget[b] ^ 0xFFU);
+        }
+      }
+      seed_bootstraps(ctx);
+    }
+  }
+
   const size_t tidx = ctx->active_target_idx;
-  const uint8_t *target = ctx->info_hashes[tidx];
 
   /* 1. Iterative Kademlia crawl: pop up to 6 closest unqueried nodes every 40 ms */
   if (ctx->frontier_count > 0 &&
@@ -712,62 +911,32 @@ int zpsync_dht_ctx_step(zpsync_dht_ctx_s *ctx, uint64_t now_ms,
     }
   }
 
-  /* 2. Drain all pending KRPC replies */
+  /* 2. Drain pending KRPC replies only when owning a dedicated socket */
   size_t new_count = 0;
-  for (int drain = 0; drain < 256; ++drain) {
-    uint8_t rx[ZPSYNC_DHT_MAX_PACKET];
-    uint8_t src_fam = 0;
-    uint8_t src_ip[16];
-    uint16_t src_port = 0;
-    int n = zpsync_udp_recvfrom(ctx->sock, &src_fam, src_ip, &src_port, rx, sizeof(rx));
-    if (n < 0) break;
-    if (n == 0) continue;
-
-    zpsync_dht_reply_s rep;
-    if (zpsync_dht_decode_reply(rx, (size_t)n, &rep) != 0) continue;
-    ++ctx->replies_rx;
-
-    for (size_t p = 0; p < rep.peer_count; ++p) {
-      const zpsync_dht_peer_s *cand = &rep.peers[p];
-      if (ctx->has_self_filter &&
-          memcmp(cand->ip, ctx->self_public_ip, 4) == 0 &&
-          cand->port == ctx->self_public_port) {
-        continue;
-      }
-      size_t prev = ctx->peer_count;
-      add_unique_peer(ctx->peers, &ctx->peer_count, ZPSYNC_DHT_MAX_PEERS, cand);
-      if (ctx->peer_count > prev && out_new_peers != NULL &&
-          new_count < max_new_peers) {
-        out_new_peers[new_count++] = *cand;
-      }
-    }
-
-    for (size_t k = 0; k < rep.node_count; ++k) {
-      insert_frontier_node(ctx, target, &rep.nodes[k]);
-    }
-
-    if (rep.has_sender_id && rep.token_len > 0) {
-      (void)insert_sorted_responder(ctx, target, rep.sender_id, src_ip, src_port,
-                                    rep.token, rep.token_len, now_ms);
-    }
-  }
-
-  /* Update convergence metric & announce on the closest 8 responders */
-  if (ctx->responder_count > 0) {
-    ctx->best_prefix_bits =
-        zpsync_dht_common_prefix_bits(target, ctx->responders[0].node_id);
-    size_t top_k = ctx->responder_count < 8U ? ctx->responder_count : 8U;
-    for (size_t i = 0; i < top_k; ++i) {
-      if (!ctx->responders[i].announced) {
-        send_announce_one(ctx, &ctx->responders[i], tidx, now_ms);
-      }
+  if (ctx->owns_sock) {
+    for (int drain = 0; drain < 256; ++drain) {
+      uint8_t rx[ZPSYNC_DHT_MAX_PACKET];
+      uint8_t src_fam = 0;
+      uint8_t src_ip[16];
+      uint16_t src_port = 0;
+      int n = zpsync_udp_recvfrom(ctx->sock, &src_fam, src_ip, &src_port, rx, sizeof(rx));
+      if (n < 0) break;
+      if (n == 0 || src_fam != 4) continue;
+      zpsync_dht_peer_s *dst =
+          (out_new_peers != NULL && new_count < max_new_peers)
+              ? (out_new_peers + new_count)
+              : NULL;
+      size_t cap = (dst != NULL) ? (max_new_peers - new_count) : 0U;
+      int added = zpsync_dht_feed_packet(ctx, src_ip, src_port, rx, (size_t)n,
+                                         now_ms, dst, cap);
+      if (added > 0) new_count += (size_t)added;
     }
   }
 
   /* 3. Periodic re-query every 1500 ms on closest 8 responders (or re-seed bootstraps) */
   if (ctx->last_requery_ms == 0 || now_ms >= ctx->last_requery_ms + 1500ULL) {
     ctx->last_requery_ms = now_ms;
-    if (ctx->responder_count > 0) {
+    if (ctx->responder_count > 0 && now_ms < ctx->last_reply_ms + 8000ULL) {
       size_t limit = ctx->responder_count < 8U ? ctx->responder_count : 8U;
       for (size_t i = 0; i < limit; ++i) {
         if (now_ms >= ctx->responders[i].last_query_ms + 1000ULL) {
@@ -792,10 +961,10 @@ int zpsync_dht_ctx_step(zpsync_dht_ctx_s *ctx, uint64_t now_ms,
 
 void zpsync_dht_ctx_close(zpsync_dht_ctx_s *ctx) {
   if (ctx == NULL) return;
-  if (ctx->sock != ZPSYNC_INVALID_SOCK) {
+  if (ctx->owns_sock && ctx->sock != ZPSYNC_INVALID_SOCK) {
     zpsync_sock_close(ctx->sock);
-    ctx->sock = ZPSYNC_INVALID_SOCK;
   }
+  ctx->sock = ZPSYNC_INVALID_SOCK;
 }
 
 int zpsync_dht_rendezvous(const uint8_t *secret, size_t secret_len,
@@ -818,7 +987,7 @@ int zpsync_dht_rendezvous(const uint8_t *secret, size_t secret_len,
   while (zpsync_now_ms() < deadline) {
     uint64_t now = zpsync_now_ms();
     (void)zpsync_dht_ctx_step(&ctx, now, NULL, 0);
-    if (ctx.peer_count > 0 && ctx.responder_count > 0) {
+    if (ctx.best_prefix_bits >= 16U && ctx.peer_count > 0 && ctx.announces_sent > 0U) {
       break;
     }
     now = zpsync_now_ms();

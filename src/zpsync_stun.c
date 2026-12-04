@@ -121,11 +121,14 @@ int zpsync_stun_parse_binding_response(const uint8_t expected_tx_id[12],
 
 static int stun_query_on_sock(zpsync_sock_t sock, const char *host, uint16_t port,
                               uint32_t timeout_ms, zpsync_mapped_addr_s *out_addr,
-                              uint32_t *out_rtt_ms) {
+                              uint32_t *out_rtt_ms, uint8_t out_srv_ip[4]) {
   uint8_t fam = 0;
   uint8_t server_ip[16];
   if (zpsync_resolve_host(host, 4, &fam, server_ip) != 0 || fam != 4) {
     return -1;
+  }
+  if (out_srv_ip != NULL) {
+    memcpy(out_srv_ip, server_ip, 4);
   }
 
   uint8_t tx_id[12];
@@ -182,7 +185,7 @@ int zpsync_stun_query_v4(const char *host, uint16_t port, uint16_t local_port_hi
   zpsync_sock_t sock =
       zpsync_udp_open_session(4, local_port_hint, &bound, NULL);
   if (sock == ZPSYNC_INVALID_SOCK) return -1;
-  int rc = stun_query_on_sock(sock, host, port, timeout_ms, out_addr, out_rtt_ms);
+  int rc = stun_query_on_sock(sock, host, port, timeout_ms, out_addr, out_rtt_ms, NULL);
   zpsync_sock_close(sock);
   return rc;
 }
@@ -246,12 +249,19 @@ int zpsync_probe_network_on_sock(zpsync_sock_t sock, uint16_t bound_port,
       {ZPSYNC_STUN_TERTIARY_HOST, ZPSYNC_STUN_TERTIARY_PORT},
   };
 
+  uint8_t local_v4[4] = {127, 0, 0, 1};
+  (void)zpsync_discover_local_ipv4(local_v4);
+
   size_t pri_idx = 3U;
   for (size_t i = 0; i < 3U; ++i) {
     uint32_t rtt1 = 0;
+    uint8_t srv_ip[4] = {0};
     if (stun_query_on_sock(sock, STUN_SERVERS[i].host, STUN_SERVERS[i].port,
-                           timeout_ms, &out_probe->public_v4, &rtt1) == 0) {
+                           timeout_ms, &out_probe->public_v4, &rtt1,
+                           srv_ip) == 0) {
       out_probe->rtt_ms = rtt1;
+      memcpy(out_probe->stun_server_ip, srv_ip, 4);
+      out_probe->stun_server_port = STUN_SERVERS[i].port;
       pri_idx = i;
       break;
     }
@@ -263,22 +273,26 @@ int zpsync_probe_network_on_sock(zpsync_sock_t sock, uint16_t bound_port,
       if (i == pri_idx) continue;
       memset(&alt, 0, sizeof(alt));
       if (stun_query_on_sock(sock, STUN_SERVERS[i].host, STUN_SERVERS[i].port,
-                             timeout_ms, &alt, NULL) == 0) {
+                             timeout_ms, &alt, NULL, NULL) == 0) {
         alt_ok = true;
         break;
       }
     }
+    bool same_ip_as_local =
+        (local_v4[0] != 127U &&
+         memcmp(out_probe->public_v4.addr, local_v4, 4) == 0);
     if (alt_ok) {
       out_probe->port_stride = (int32_t)alt.port - (int32_t)out_probe->public_v4.port;
       if (alt.port != out_probe->public_v4.port) {
         out_probe->nat_type = ZPSYNC_NAT_SYMMETRIC;
-      } else if (bound_port > 0 && alt.port == bound_port) {
+      } else if (same_ip_as_local && bound_port > 0 && alt.port == bound_port) {
         out_probe->nat_type = ZPSYNC_NAT_OPEN_INTERNET;
       } else {
         out_probe->nat_type = ZPSYNC_NAT_CONE;
       }
     } else {
-      out_probe->nat_type = ZPSYNC_NAT_CONE;
+      out_probe->nat_type =
+          same_ip_as_local ? ZPSYNC_NAT_OPEN_INTERNET : ZPSYNC_NAT_CONE;
     }
   }
 

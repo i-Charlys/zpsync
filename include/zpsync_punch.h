@@ -72,6 +72,8 @@ typedef struct {
   uint8_t local_is_initiator;
   uint8_t pfs_enabled;
   uint8_t pfs_key[ZPSYNC_KEY_BYTES]; /**< Forward-secure key if X25519 succeeded */
+  uint64_t local_nonce;
+  uint8_t local_eph_pub[ZPSYNC_X25519_BYTES];
 } zpsync_punch_out_s;
 
 /**

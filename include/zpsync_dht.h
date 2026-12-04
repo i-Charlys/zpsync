@@ -128,6 +128,13 @@ int zpsync_dht_encode_announce_peer(const uint8_t tx_id[2],
                                     size_t token_len, uint8_t *out_buf,
                                     size_t max_len);
 
+int zpsync_dht_encode_announce_peer_ex(const uint8_t tx_id[2],
+                                       const uint8_t self_id[ZPSYNC_DHT_NODE_ID_BYTES],
+                                       const uint8_t info_hash[ZPSYNC_DHT_NODE_ID_BYTES],
+                                       uint16_t port, bool implied_port,
+                                       const uint8_t *token, size_t token_len,
+                                       uint8_t *out_buf, size_t max_len);
+
 /**
  * @brief Encodes a BEP 44 `get` query for an immutable/mutable item target.
  */
@@ -203,6 +210,7 @@ typedef struct {
 
 typedef struct {
   zpsync_sock_t sock;
+  uint8_t owns_sock;
   uint8_t self_id[ZPSYNC_DHT_NODE_ID_BYTES];
   uint8_t info_hashes[3][ZPSYNC_DHT_NODE_ID_BYTES];
   uint8_t active_target_idx;
@@ -230,17 +238,31 @@ typedef struct {
   uint16_t tx_seq;
   uint64_t last_burst_ms;
   uint64_t last_requery_ms;
+  uint64_t last_reply_ms;
+  uint64_t last_target_switch_ms;
 
   uint32_t queries_sent;
   uint32_t replies_rx;
   uint32_t announces_sent;
   uint32_t best_prefix_bits;
+  uint32_t sybils_filtered;
 } zpsync_dht_ctx_s;
 
 int zpsync_dht_ctx_init(zpsync_dht_ctx_s *ctx, const uint8_t *secret,
                         size_t secret_len, uint16_t local_announce_port,
                         uint64_t utc_now_s, const uint8_t *opt_self_ip,
                         uint16_t opt_self_port);
+
+int zpsync_dht_ctx_init_on_sock(zpsync_dht_ctx_s *ctx, zpsync_sock_t shared_sock,
+                                const uint8_t *secret, size_t secret_len,
+                                uint16_t local_announce_port, uint64_t utc_now_s,
+                                const uint8_t *opt_self_ip,
+                                uint16_t opt_self_port);
+
+int zpsync_dht_feed_packet(zpsync_dht_ctx_s *ctx, const uint8_t src_ip[4],
+                           uint16_t src_port, const uint8_t *pkt, size_t pkt_len,
+                           uint64_t now_ms, zpsync_dht_peer_s *out_new_peers,
+                           size_t max_new_peers);
 
 int zpsync_dht_ctx_step(zpsync_dht_ctx_s *ctx, uint64_t now_ms,
                         zpsync_dht_peer_s *out_new_peers, size_t max_new_peers);

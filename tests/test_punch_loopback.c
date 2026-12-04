@@ -252,6 +252,68 @@ static void test_manual_same_port_fallback(void) {
   assert(a.rc == 0 && b.rc == 0);
   assert(a.res.local_port != b.res.local_port);
   assert(a.res.session_id == b.res.session_id);
+  assert(a.res.local_nonce != 0);
+  assert(b.res.local_nonce != 0);
+  zpsync_close(&a.res);
+  zpsync_close(&b.res);
+}
+
+typedef struct {
+  zpsync_result_s *res;
+  const uint8_t *secret;
+  size_t secret_len;
+  uint64_t new_epoch;
+  uint16_t lport;
+  uint16_t pport;
+  int rc;
+} hop_task_s;
+
+static THREAD_RET run_hop_thread(void *arg) {
+  hop_task_s *h = (hop_task_s *)arg;
+  h->rc = zpsync_hop_make_before_break_ex(h->res, h->secret, h->secret_len,
+                                          h->new_epoch, h->lport, h->pport, 1200U);
+  return 0;
+}
+
+static void test_hop_make_before_break(void) {
+  static const uint8_t secret[] = "zpsync-mbb-hop-key";
+  peer_task_s a, b;
+  memset(&a, 0, sizeof(a));
+  memset(&b, 0, sizeof(b));
+
+  a.cfg = (zpsync_config_s){.secret = secret,
+                            .secret_len = sizeof(secret) - 1U,
+                            .manual_peer_ip = "127.0.0.1",
+                            .manual_peer_port = 41202U,
+                            .local_port_override = 41201U,
+                            .disable_sentinel = true,
+                            .punch_timeout_ms = 2000U,
+                            .time_window_override = 790ULL};
+  b.cfg = (zpsync_config_s){.secret = secret,
+                            .secret_len = sizeof(secret) - 1U,
+                            .manual_peer_ip = "127.0.0.1",
+                            .manual_peer_port = 41201U,
+                            .local_port_override = 41202U,
+                            .disable_sentinel = true,
+                            .punch_timeout_ms = 2000U,
+                            .time_window_override = 790ULL};
+
+  thread_t ta, tb;
+  THREAD_CREATE(ta, run_connect_thread, &a);
+  THREAD_CREATE(tb, run_connect_thread, &b);
+  THREAD_JOIN(ta);
+  THREAD_JOIN(tb);
+  assert(a.rc == 0 && b.rc == 0);
+
+  hop_task_s ha = {&a.res, secret, sizeof(secret) - 1U, 791ULL, 41211U, 41212U, -1};
+  hop_task_s hb = {&b.res, secret, sizeof(secret) - 1U, 791ULL, 41212U, 41211U, -1};
+  THREAD_CREATE(ta, run_hop_thread, &ha);
+  THREAD_CREATE(tb, run_hop_thread, &hb);
+  THREAD_JOIN(ta);
+  THREAD_JOIN(tb);
+  assert(ha.rc == 0 && hb.rc == 0);
+  assert(a.res.hop_epoch == 791ULL && b.res.hop_epoch == 791ULL);
+
   zpsync_close(&a.res);
   zpsync_close(&b.res);
 }
@@ -261,6 +323,7 @@ int main(void) {
   test_birthday_paradox_spray();
   test_same_pc_zero_config_rendezvous();
   test_manual_same_port_fallback();
+  test_hop_make_before_break();
   printf("test_punch_loopback: PASS\n");
   return 0;
 }

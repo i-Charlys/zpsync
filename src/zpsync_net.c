@@ -105,7 +105,13 @@ zpsync_sock_t zpsync_udp_open(uint8_t family, uint16_t bind_port, bool reuse_add
   if (sock == ZPSYNC_INVALID_SOCK) return ZPSYNC_INVALID_SOCK;
 
   if (reuse_addr) {
-    int opt = 1;
+  #if defined(_WIN32)
+  BOOL new_behavior = FALSE;
+  DWORD bytes_returned = 0;
+  WSAIoctl(sock, SIO_UDP_CONNRESET, &new_behavior, sizeof(new_behavior), NULL, 0,
+           &bytes_returned, NULL, NULL);
+#endif
+  int opt = 1;
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
   } else {
 #if defined(_WIN32) && defined(SO_EXCLUSIVEADDRUSE)
@@ -191,6 +197,12 @@ zpsync_sock_t zpsync_udp_open_lan_beacon(uint16_t mcast_port,
   zpsync_sock_t sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   if (sock == ZPSYNC_INVALID_SOCK) return ZPSYNC_INVALID_SOCK;
 
+#if defined(_WIN32)
+  BOOL new_behavior = FALSE;
+  DWORD bytes_returned = 0;
+  WSAIoctl(sock, SIO_UDP_CONNRESET, &new_behavior, sizeof(new_behavior), NULL, 0,
+           &bytes_returned, NULL, NULL);
+#endif
   int opt = 1;
   setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
 #if defined(SO_REUSEPORT) && !defined(_WIN32)
@@ -247,7 +259,7 @@ int zpsync_discover_local_ipv4(uint8_t out_ipv4[4]) {
   zpsync_sock_t sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   if (sock == ZPSYNC_INVALID_SOCK) return -1;
 
-  static const char *const probes[] = {"1.1.1.1", "239.255.77.77", "192.168.0.1"};
+  static const char *const probes[] = {"239.255.77.77", "1.1.1.1", "192.168.0.1"};
   int rc = -1;
   for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); ++i) {
     struct sockaddr_in dst;
@@ -415,7 +427,7 @@ int zpsync_poll_readable(const zpsync_sock_t *socks, size_t count,
   if (n <= 0) return n;
   int ready = 0;
   for (size_t i = 0; i < count; ++i) {
-    if ((fds[i].revents & (POLLRDNORM | POLLIN)) != 0) {
+    if ((fds[i].revents & (POLLRDNORM | POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0) {
       out_ready_bitmap[i >> 3] |= (uint8_t)(1U << (i & 7U));
       ++ready;
     }
@@ -433,7 +445,7 @@ int zpsync_poll_readable(const zpsync_sock_t *socks, size_t count,
   if (n <= 0) return n;
   int ready = 0;
   for (size_t i = 0; i < count; ++i) {
-    if ((fds[i].revents & POLLIN) != 0) {
+    if ((fds[i].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0) {
       out_ready_bitmap[i >> 3] |= (uint8_t)(1U << (i & 7U));
       ++ready;
     }

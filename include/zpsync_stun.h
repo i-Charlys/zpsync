@@ -22,8 +22,8 @@ extern "C" {
 #define ZPSYNC_STUN_DEFAULT_PORT 3478U
 #define ZPSYNC_STUN_ALT_HOST "stun.l.google.com"
 #define ZPSYNC_STUN_ALT_PORT 19302U
-#define ZPSYNC_STUN_TERTIARY_HOST "stun1.l.google.com"
-#define ZPSYNC_STUN_TERTIARY_PORT 19302U
+#define ZPSYNC_STUN_TERTIARY_HOST "stun.sipgate.net"
+#define ZPSYNC_STUN_TERTIARY_PORT 3478U
 
 typedef enum {
   ZPSYNC_NAT_UNKNOWN = 0,
@@ -46,6 +46,8 @@ typedef struct {
   zpsync_nat_type_e nat_type;
   int32_t port_stride; /**< Measured symmetric NAT port delta (alt_port - pri_port) */
   uint32_t rtt_ms;
+  uint8_t stun_server_ip[4];
+  uint16_t stun_server_port;
 } zpsync_net_probe_s;
 
 /**

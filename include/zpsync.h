@@ -92,6 +92,8 @@ typedef struct {
   uint8_t local_is_initiator;  /**< 1 if initiator, 0 if responder */
   uint8_t pfs_enabled;         /**< 1 if X25519 Forward Secrecy is active */
   zpsync_suite_e active_suite; /**< Active crypto-agile suite */
+  uint64_t local_nonce;        /**< Local handshake nonce */
+  uint8_t local_eph_pub[ZPSYNC_X25519_BYTES]; /**< Local X25519 public key */
 } zpsync_result_s;
 
 /**
