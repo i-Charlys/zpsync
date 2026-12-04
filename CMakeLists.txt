@@ -141,7 +141,7 @@ if(WIN32)
 else()
   find_package(Threads REQUIRED)
   target_link_libraries(zpsync PUBLIC Threads::Threads)
-  target_compile_definitions(zpsync PRIVATE _POSIX_C_SOURCE=200809L)
+  target_compile_definitions(zpsync PRIVATE _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE=1)
 endif()
 
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
