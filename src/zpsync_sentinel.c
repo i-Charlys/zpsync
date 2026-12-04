@@ -229,20 +229,26 @@ int zpsync_sentinel_recv_v4(const uint8_t key[ZPSYNC_KEY_BYTES], uint32_t timeou
   uint64_t deadline = zpsync_now_ms() + timeout_ms;
   int rc = 1; /* timeout */
   while (zpsync_now_ms() < deadline) {
+    uint64_t now = zpsync_now_ms();
+    if (now >= deadline) break;
     uint8_t ready = 0;
-    uint32_t rem = (uint32_t)(deadline - zpsync_now_ms());
+    uint32_t rem = (uint32_t)(deadline - now);
     uint32_t wait_ms = rem < 50U ? rem : 50U;
     if (zpsync_poll_readable(&sock, 1, wait_ms, &ready) > 0 && (ready & 1U)) {
-      uint8_t buf[512];
-      uint8_t fam = 0;
-      uint8_t src_addr[16];
-      uint16_t src_port = 0;
-      int n = zpsync_udp_recvfrom(sock, &fam, src_addr, &src_port, buf, sizeof(buf));
-      if (n > 0 && zpsync_sentinel_parse_icmp(key, buf, (size_t)n, out_info) == 0) {
-        memcpy(out_src_ipv4, src_addr, 4);
-        rc = 0;
-        break;
+      for (int drain = 0; drain < 64; ++drain) {
+        uint8_t buf[512];
+        uint8_t fam = 0;
+        uint8_t src_addr[16];
+        uint16_t src_port = 0;
+        int n = zpsync_udp_recvfrom(sock, &fam, src_addr, &src_port, buf, sizeof(buf));
+        if (n < 0) break;
+        if (n > 0 && zpsync_sentinel_parse_icmp(key, buf, (size_t)n, out_info) == 0) {
+          memcpy(out_src_ipv4, src_addr, 4);
+          rc = 0;
+          break;
+        }
       }
+      if (rc == 0) break;
     }
   }
 

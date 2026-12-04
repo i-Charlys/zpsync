@@ -142,6 +142,7 @@ static int stun_query_on_sock(zpsync_sock_t sock, const char *host, uint16_t por
 
   while (zpsync_now_ms() < deadline) {
     uint64_t now = zpsync_now_ms();
+    if (now >= deadline) break;
     if (now >= next_tx) {
       zpsync_udp_sendto(sock, 4, server_ip, port, req, sizeof(req));
       next_tx = now + 350U;
@@ -151,19 +152,22 @@ static int stun_query_on_sock(zpsync_sock_t sock, const char *host, uint16_t por
     uint32_t rem = (uint32_t)(deadline - now);
     uint32_t wait_ms = rem < 100U ? rem : 100U;
     if (zpsync_poll_readable(&sock, 1, wait_ms, &ready) > 0 && (ready & 1U)) {
-      uint8_t rx_buf[512];
-      uint8_t src_fam = 0;
-      uint8_t src_ip[16];
-      uint16_t src_port = 0;
-      int n = zpsync_udp_recvfrom(sock, &src_fam, src_ip, &src_port, rx_buf,
-                                  sizeof(rx_buf));
-      if (n > 0 &&
-          zpsync_stun_parse_binding_response(tx_id, rx_buf, (size_t)n, out_addr) == 0) {
-        if (out_rtt_ms != NULL) {
-          uint64_t elapsed = zpsync_now_ms() - t0;
-          *out_rtt_ms = (uint32_t)(elapsed > 0 ? elapsed : 1U);
+      for (int drain = 0; drain < 32; ++drain) {
+        uint8_t rx_buf[512];
+        uint8_t src_fam = 0;
+        uint8_t src_ip[16];
+        uint16_t src_port = 0;
+        int n = zpsync_udp_recvfrom(sock, &src_fam, src_ip, &src_port, rx_buf,
+                                    sizeof(rx_buf));
+        if (n < 0) break;
+        if (n > 0 &&
+            zpsync_stun_parse_binding_response(tx_id, rx_buf, (size_t)n, out_addr) == 0) {
+          if (out_rtt_ms != NULL) {
+            uint64_t elapsed = zpsync_now_ms() - t0;
+            *out_rtt_ms = (uint32_t)(elapsed > 0 ? elapsed : 1U);
+          }
+          return 0;
         }
-        return 0;
       }
     }
   }
@@ -175,7 +179,8 @@ int zpsync_stun_query_v4(const char *host, uint16_t port, uint16_t local_port_hi
                          uint32_t *out_rtt_ms) {
   if (host == NULL || port == 0 || out_addr == NULL) return -1;
   uint16_t bound = 0;
-  zpsync_sock_t sock = zpsync_udp_open(4, local_port_hint, true, true, &bound);
+  zpsync_sock_t sock =
+      zpsync_udp_open_session(4, local_port_hint, &bound, NULL);
   if (sock == ZPSYNC_INVALID_SOCK) return -1;
   int rc = stun_query_on_sock(sock, host, port, timeout_ms, out_addr, out_rtt_ms);
   zpsync_sock_close(sock);
@@ -219,17 +224,15 @@ int zpsync_discover_local_ipv6(uint8_t out_ipv6[16]) {
   return rc;
 }
 
-int zpsync_probe_network(uint16_t local_port_hint, uint32_t timeout_ms,
-                         zpsync_net_probe_s *out_probe) {
+int zpsync_probe_network_on_sock(zpsync_sock_t sock, uint16_t bound_port,
+                                 uint32_t timeout_ms,
+                                 zpsync_net_probe_s *out_probe) {
   if (out_probe == NULL) return -1;
   memset(out_probe, 0, sizeof(*out_probe));
 
   if (zpsync_discover_local_ipv6(out_probe->local_ipv6) == 0) {
     out_probe->has_ipv6 = 1;
   }
-
-  uint16_t bound_port = 0;
-  zpsync_sock_t sock = zpsync_udp_open(4, local_port_hint, true, true, &bound_port);
   if (sock == ZPSYNC_INVALID_SOCK) {
     return out_probe->has_ipv6 ? 0 : -1;
   }
@@ -246,7 +249,7 @@ int zpsync_probe_network(uint16_t local_port_hint, uint32_t timeout_ms,
       out_probe->port_stride = (int32_t)alt.port - (int32_t)out_probe->public_v4.port;
       if (alt.port != out_probe->public_v4.port) {
         out_probe->nat_type = ZPSYNC_NAT_SYMMETRIC;
-      } else if (alt.port == bound_port) {
+      } else if (bound_port > 0 && alt.port == bound_port) {
         out_probe->nat_type = ZPSYNC_NAT_OPEN_INTERNET;
       } else {
         out_probe->nat_type = ZPSYNC_NAT_CONE;
@@ -256,6 +259,18 @@ int zpsync_probe_network(uint16_t local_port_hint, uint32_t timeout_ms,
     }
   }
 
-  zpsync_sock_close(sock);
   return (out_probe->has_ipv6 || out_probe->public_v4.valid) ? 0 : -1;
+}
+
+int zpsync_probe_network(uint16_t local_port_hint, uint32_t timeout_ms,
+                         zpsync_net_probe_s *out_probe) {
+  if (out_probe == NULL) return -1;
+  uint16_t bound_port = 0;
+  zpsync_sock_t sock =
+      zpsync_udp_open_session(4, local_port_hint, &bound_port, NULL);
+  int rc = zpsync_probe_network_on_sock(sock, bound_port, timeout_ms, out_probe);
+  if (sock != ZPSYNC_INVALID_SOCK) {
+    zpsync_sock_close(sock);
+  }
+  return rc;
 }

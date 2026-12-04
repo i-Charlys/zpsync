@@ -23,6 +23,12 @@ void zpsync_sleep_ms(uint32_t ms);
 
 zpsync_sock_t zpsync_udp_open(uint8_t family, uint16_t bind_port, bool reuse_addr,
                               bool non_blocking, uint16_t *out_bound_port);
+zpsync_sock_t zpsync_udp_open_session(uint8_t family, uint16_t preferred_port,
+                                      uint16_t *out_bound_port,
+                                      bool *out_used_preferred);
+zpsync_sock_t zpsync_udp_open_lan_beacon(uint16_t mcast_port,
+                                         const char *mcast_group_v4);
+int zpsync_discover_local_ipv4(uint8_t out_ipv4[4]);
 void zpsync_sock_close(zpsync_sock_t sock);
 int zpsync_sock_connect_peer(zpsync_sock_t sock, uint8_t family,
                              const uint8_t addr[16], uint16_t port);

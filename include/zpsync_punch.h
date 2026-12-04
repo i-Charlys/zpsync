@@ -87,6 +87,20 @@ int zpsync_hs_seal(const uint8_t key[ZPSYNC_KEY_BYTES],
 int zpsync_hs_open(const uint8_t key[ZPSYNC_KEY_BYTES], const uint8_t *wire,
                    size_t wire_len, zpsync_hs_msg_s *out_msg);
 
+int zpsync_hs_send(zpsync_sock_t sock, uint8_t family, const uint8_t addr[16],
+                   uint16_t port, const uint8_t key[ZPSYNC_KEY_BYTES],
+                   uint8_t msg_type, uint64_t session_id, uint64_t local_nonce,
+                   const uint8_t eph_pub[ZPSYNC_X25519_BYTES]);
+
+void zpsync_punch_finalize_out(const uint8_t base_key[ZPSYNC_KEY_BYTES],
+                               const uint8_t eph_priv[ZPSYNC_X25519_BYTES],
+                               const uint8_t remote_pub[ZPSYNC_X25519_BYTES],
+                               uint64_t local_nonce, uint64_t remote_nonce,
+                               uint64_t session_id, zpsync_sock_t sock,
+                               uint8_t family, const uint8_t peer_addr[16],
+                               uint16_t local_port, uint16_t peer_port,
+                               uint32_t rtt_ms, zpsync_punch_out_s *out);
+
 /**
  * @brief Brique 2: IPv6 direct deterministic-port handshake.
  *        Opens an AF_INET6 UDP socket on @p local_port (or Port_Cible), sends

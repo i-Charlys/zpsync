@@ -85,6 +85,9 @@ static void test_krpc_encode_decode(void) {
   assert(rep.peers[0].ip[0] == 198 && rep.peers[0].port == 50000U);
   assert(rep.token_len == 5 && memcmp(rep.token, "mytok", 5) == 0);
 
+  /* Reject truncated KRPC reply missing closing 'e' */
+  assert(zpsync_dht_decode_reply(rep_buf, w.len - 1U, &rep) != 0);
+
   /* Kademlia XOR distance comparison */
   uint8_t target[20] = {0};
   uint8_t closer[20] = {0};

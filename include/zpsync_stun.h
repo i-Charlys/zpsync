@@ -7,6 +7,7 @@
  *        plus local global-unicast IPv6 discovery.
  */
 
+#include "zpsync_punch.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -93,6 +94,10 @@ int zpsync_discover_local_ipv6(uint8_t out_ipv6[16]);
  */
 int zpsync_probe_network(uint16_t local_port_hint, uint32_t timeout_ms,
                          zpsync_net_probe_s *out_probe);
+
+int zpsync_probe_network_on_sock(zpsync_sock_t sock, uint16_t bound_port,
+                                 uint32_t timeout_ms,
+                                 zpsync_net_probe_s *out_probe);
 
 #ifdef __cplusplus
 }

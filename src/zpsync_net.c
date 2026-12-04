@@ -38,13 +38,21 @@ int zpsync_net_init(void) {
 
 uint64_t zpsync_now_ms(void) {
 #if defined(_WIN32)
-  static LARGE_INTEGER freq = {0};
-  LARGE_INTEGER counter;
-  if (freq.QuadPart == 0) {
-    QueryPerformanceFrequency(&freq);
+  static volatile LONGLONG cached_freq = 0;
+  LONGLONG f_val = cached_freq;
+  if (f_val == 0) {
+    LARGE_INTEGER freq;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) {
+      return (uint64_t)GetTickCount64();
+    }
+    f_val = freq.QuadPart;
+    InterlockedCompareExchange64(&cached_freq, f_val, 0);
   }
+  LARGE_INTEGER counter;
   QueryPerformanceCounter(&counter);
-  return (uint64_t)((counter.QuadPart * 1000ULL) / (uint64_t)freq.QuadPart);
+  uint64_t q = (uint64_t)counter.QuadPart;
+  uint64_t f = (uint64_t)f_val;
+  return (q / f) * 1000ULL + ((q % f) * 1000ULL) / f;
 #else
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -94,6 +102,12 @@ zpsync_sock_t zpsync_udp_open(uint8_t family, uint16_t bind_port, bool reuse_add
   if (reuse_addr) {
     int opt = 1;
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+  } else {
+#if defined(_WIN32) && defined(SO_EXCLUSIVEADDRUSE)
+    int excl = 1;
+    setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&excl,
+               sizeof(excl));
+#endif
   }
 #if defined(_WIN32)
   /* Prevent ICMP Port Unreachable from poisoning UDP sockets during NAT punch */
@@ -149,6 +163,109 @@ zpsync_sock_t zpsync_udp_open(uint8_t family, uint16_t bind_port, bool reuse_add
   }
 
   return sock;
+}
+
+zpsync_sock_t zpsync_udp_open_session(uint8_t family, uint16_t preferred_port,
+                                      uint16_t *out_bound_port,
+                                      bool *out_used_preferred) {
+  if (preferred_port > 0) {
+    zpsync_sock_t s =
+        zpsync_udp_open(family, preferred_port, false, true, out_bound_port);
+    if (s != ZPSYNC_INVALID_SOCK) {
+      if (out_used_preferred != NULL) *out_used_preferred = true;
+      return s;
+    }
+  }
+  if (out_used_preferred != NULL) *out_used_preferred = false;
+  return zpsync_udp_open(family, 0, false, true, out_bound_port);
+}
+
+zpsync_sock_t zpsync_udp_open_lan_beacon(uint16_t mcast_port,
+                                         const char *mcast_group_v4) {
+  if (zpsync_net_init() != 0) return ZPSYNC_INVALID_SOCK;
+  zpsync_sock_t sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (sock == ZPSYNC_INVALID_SOCK) return ZPSYNC_INVALID_SOCK;
+
+  int opt = 1;
+  setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+#if defined(SO_REUSEPORT) && !defined(_WIN32)
+  setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, (const char *)&opt, sizeof(opt));
+#endif
+  setsockopt(sock, SOL_SOCKET, SO_BROADCAST, (const char *)&opt, sizeof(opt));
+
+  int loop = 1;
+  setsockopt(sock, IPPROTO_IP, IP_MULTICAST_LOOP, (const char *)&loop, sizeof(loop));
+  int ttl = 1;
+  setsockopt(sock, IPPROTO_IP, IP_MULTICAST_TTL, (const char *)&ttl, sizeof(ttl));
+
+  struct sockaddr_in sin;
+  memset(&sin, 0, sizeof(sin));
+  sin.sin_family = AF_INET;
+  sin.sin_port = htons(mcast_port);
+  sin.sin_addr.s_addr = htonl(INADDR_ANY);
+  if (bind(sock, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
+    zpsync_sock_close(sock);
+    return ZPSYNC_INVALID_SOCK;
+  }
+
+  if (mcast_group_v4 != NULL) {
+    struct ip_mreq mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    if (inet_pton(AF_INET, mcast_group_v4, &mreq.imr_multiaddr) == 1) {
+      mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+      (void)setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mreq,
+                       sizeof(mreq));
+      uint8_t lan_ip[4] = {127, 0, 0, 1};
+      if (zpsync_discover_local_ipv4(lan_ip) == 0 && lan_ip[0] != 127U) {
+        memcpy(&mreq.imr_interface, lan_ip, 4);
+        (void)setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mreq,
+                         sizeof(mreq));
+      }
+    }
+  }
+
+  if (set_nonblocking(sock, true) != 0) {
+    zpsync_sock_close(sock);
+    return ZPSYNC_INVALID_SOCK;
+  }
+  return sock;
+}
+
+int zpsync_discover_local_ipv4(uint8_t out_ipv4[4]) {
+  if (out_ipv4 == NULL) return -1;
+  out_ipv4[0] = 127;
+  out_ipv4[1] = 0;
+  out_ipv4[2] = 0;
+  out_ipv4[3] = 1;
+  if (zpsync_net_init() != 0) return -1;
+
+  zpsync_sock_t sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (sock == ZPSYNC_INVALID_SOCK) return -1;
+
+  static const char *const probes[] = {"1.1.1.1", "239.255.77.77", "192.168.0.1"};
+  int rc = -1;
+  for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); ++i) {
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(53);
+    inet_pton(AF_INET, probes[i], &dst.sin_addr);
+    if (connect(sock, (struct sockaddr *)&dst, sizeof(dst)) == 0) {
+      struct sockaddr_in local;
+      socklen_t len = sizeof(local);
+      if (getsockname(sock, (struct sockaddr *)&local, &len) == 0 &&
+          local.sin_family == AF_INET) {
+        const uint8_t *b = (const uint8_t *)&local.sin_addr;
+        if (b[0] != 0U && b[0] != 127U) {
+          memcpy(out_ipv4, b, 4);
+          rc = 0;
+          break;
+        }
+      }
+    }
+  }
+  zpsync_sock_close(sock);
+  return rc;
 }
 
 void zpsync_sock_close(zpsync_sock_t sock) {

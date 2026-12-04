@@ -33,8 +33,19 @@ typedef enum {
   ZPSYNC_PATH_IPV6_DIRECT = 1,
   ZPSYNC_PATH_IPV4_SENTINEL = 2,
   ZPSYNC_PATH_IPV4_BIRTHDAY = 3,
-  ZPSYNC_PATH_MANUAL = 4
+  ZPSYNC_PATH_MANUAL = 4,
+  ZPSYNC_PATH_LOCAL_LAN = 5
 } zpsync_path_e;
+
+/**
+ * @brief Crypto-agile suite identifier negotiated for the cruise data plane.
+ */
+typedef enum {
+  ZPSYNC_SUITE_UNKNOWN = 0,
+  ZPSYNC_SUITE_PSK_CHACHA20 = 1,
+  ZPSYNC_SUITE_X25519_PSK_CHACHA20 = 2,
+  ZPSYNC_SUITE_HYBRID_PQC_RESERVED = 3
+} zpsync_suite_e;
 
 typedef struct {
   const uint8_t *secret;       /**< Shared secret S (required) */
@@ -74,6 +85,7 @@ typedef struct {
   uint32_t rtt_ms;             /**< Measured handshake RTT */
   uint8_t local_is_initiator;  /**< 1 if initiator, 0 if responder */
   uint8_t pfs_enabled;         /**< 1 if X25519 Forward Secrecy is active */
+  zpsync_suite_e active_suite; /**< Active crypto-agile suite */
 } zpsync_result_s;
 
 /**
@@ -120,6 +132,11 @@ void zpsync_close(zpsync_result_s *res);
  * @brief Returns a human-readable name for @p path.
  */
 const char *zpsync_path_name(zpsync_path_e path);
+
+/**
+ * @brief Returns a human-readable name for @p suite.
+ */
+const char *zpsync_suite_name(zpsync_suite_e suite);
 
 #ifdef __cplusplus
 }

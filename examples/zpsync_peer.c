@@ -92,10 +92,10 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  printf("[zpsync] Connected! Path=%s | Session=0x%llx | Role=%s | Ports %u -> %u | RTT=%u ms\n",
+  printf("[zpsync] Connected! Path=%s | Session=0x%llx | Role=%s | Ports %u -> %u | RTT=%u ms | Suite=%s\n",
          zpsync_path_name(res.active_path), (unsigned long long)res.session_id,
          res.local_is_initiator ? "Initiator" : "Responder", res.local_port,
-         res.peer_port, res.rtt_ms);
+         res.peer_port, res.rtt_ms, zpsync_suite_name(res.active_suite));
 
   /* Send one encrypted cruise test datagram */
   const uint8_t hello[] = "zpsync-rudp-cruise-ready";

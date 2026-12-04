@@ -188,14 +188,24 @@ void zpsync_cruise_rx_init(zpsync_cruise_rx_s *rx) {
   if (rx != NULL) memset(rx, 0, sizeof(*rx));
 }
 
+#define ZPSYNC_CRUISE_FLAG_TAIL_LEN 0x04U
+
 static int seal_and_send(zpsync_result_s *res, uint32_t frame_id,
                          uint16_t frag_idx, uint16_t total_frags,
-                         uint16_t payload_len, uint8_t flags,
-                         const uint8_t *payload) {
+                         uint16_t payload_len, uint16_t last_frag_len,
+                         uint8_t flags, const uint8_t *payload) {
   uint8_t plain[ZPSYNC_CRUISE_HDR_BYTES + ZPSYNC_CRUISE_MTU];
+  uint8_t enc_flags = (uint8_t)(flags & (ZPSYNC_CRUISE_FLAG_KEYFRAME |
+                                         ZPSYNC_CRUISE_FLAG_PARITY));
+  uint8_t tail_lo = 0U;
+  if (last_frag_len > 0U && last_frag_len <= ZPSYNC_CRUISE_MTU) {
+    enc_flags |= (uint8_t)(ZPSYNC_CRUISE_FLAG_TAIL_LEN |
+                           (((last_frag_len >> 8) & 0x07U) << 4));
+    tail_lo = (uint8_t)(last_frag_len & 0xFFU);
+  }
   write_be16(plain, ZPSYNC_CRUISE_MAGIC);
-  plain[2] = flags;
-  plain[3] = 0;
+  plain[2] = enc_flags;
+  plain[3] = tail_lo;
   write_be32(plain + 4, frame_id);
   write_be16(plain + 8, frag_idx);
   write_be16(plain + 10, total_frags);
@@ -226,6 +236,8 @@ int zpsync_cruise_send_frame_fec(zpsync_result_s *res, zpsync_cruise_tx_s *tx,
 
   uint32_t fid = ++tx->next_frame_id;
   uint8_t base_flags = is_keyframe ? ZPSYNC_CRUISE_FLAG_KEYFRAME : 0U;
+  uint16_t tail_rem = (uint16_t)(frame_len % ZPSYNC_CRUISE_MTU);
+  uint16_t last_frag_len = (tail_rem == 0U) ? (uint16_t)ZPSYNC_CRUISE_MTU : tail_rem;
 
   uint8_t data_mat[ZPSYNC_CRUISE_MAX_FRAGS][ZPSYNC_CRUISE_MTU];
   uint16_t data_lens[ZPSYNC_CRUISE_MAX_FRAGS];
@@ -239,9 +251,12 @@ int zpsync_cruise_send_frame_fec(zpsync_result_s *res, zpsync_cruise_tx_s *tx,
     if (chunk > max_frag_len) max_frag_len = chunk;
     if (parity_shards > 0 && total >= 2U) {
       memcpy(data_mat[i], frame + off, chunk);
+      if (chunk < ZPSYNC_CRUISE_MTU) {
+        memset(data_mat[i] + chunk, 0, ZPSYNC_CRUISE_MTU - chunk);
+      }
     }
-    if (seal_and_send(res, fid, (uint16_t)i, (uint16_t)total, chunk, base_flags,
-                      frame + off) != 0) {
+    if (seal_and_send(res, fid, (uint16_t)i, (uint16_t)total, chunk,
+                      last_frag_len, base_flags, frame + off) != 0) {
       return -1;
     }
     ++tx->frags_sent;
@@ -250,11 +265,12 @@ int zpsync_cruise_send_frame_fec(zpsync_result_s *res, zpsync_cruise_tx_s *tx,
 
   if (parity_shards > 0 && total >= 2U) {
     uint8_t par[ZPSYNC_CRUISE_MAX_PARITY][ZPSYNC_CRUISE_MTU];
-    if (zpsync_fec_encode(data_mat, data_lens, (uint16_t)total, max_frag_len,
+    if (zpsync_fec_encode((const uint8_t (*)[ZPSYNC_CRUISE_MTU])data_mat,
+                          data_lens, (uint16_t)total, max_frag_len,
                           parity_shards, par) == 0) {
       for (uint8_t p = 0; p < parity_shards; ++p) {
         if (seal_and_send(res, fid, (uint16_t)(total + p), (uint16_t)total,
-                          max_frag_len,
+                          max_frag_len, last_frag_len,
                           (uint8_t)(base_flags | ZPSYNC_CRUISE_FLAG_PARITY),
                           par[p]) == 0) {
           ++tx->fec_sent;
@@ -342,55 +358,75 @@ int zpsync_cruise_recv_frame(zpsync_result_s *res, zpsync_cruise_rx_s *rx,
     uint32_t rem = (now < deadline) ? (uint32_t)(deadline - now) : 0U;
     if (zpsync_poll_readable(&res->sock, 1, rem < 20U ? rem : 20U, &ready) > 0 &&
         (ready & 1U)) {
-      uint8_t wire[ZPSYNC_CRUISE_HDR_BYTES + ZPSYNC_CRUISE_MTU +
-                   RUDP_CRYPTO_OVERHEAD_BYTES];
-      int n = recv(res->sock, (char *)wire, (int)sizeof(wire), 0);
-      if (n <= (int)(ZPSYNC_CRUISE_HDR_BYTES + RUDP_CRYPTO_OVERHEAD_BYTES)) {
-        continue;
-      }
-      uint8_t plain[ZPSYNC_CRUISE_HDR_BYTES + ZPSYNC_CRUISE_MTU];
-      int pt_len = rudp_crypto_open(&res->crypto, NULL, 0, wire, (size_t)n, plain,
-                                    sizeof(plain));
-      if (pt_len < (int)ZPSYNC_CRUISE_HDR_BYTES) {
-        ++rx->auth_drops;
-        continue;
-      }
-      if (read_be16(plain) != ZPSYNC_CRUISE_MAGIC) continue;
-
-      uint8_t flags = plain[2];
-      uint32_t fid = read_be32(plain + 4);
-      uint16_t fidx = read_be16(plain + 8);
-      uint16_t total = read_be16(plain + 10);
-      uint16_t plen = (uint16_t)(pt_len - (int)ZPSYNC_CRUISE_HDR_BYTES);
-      if (total == 0 || total > ZPSYNC_CRUISE_MAX_FRAGS ||
-          plen > ZPSYNC_CRUISE_MTU) {
-        continue;
-      }
-
-      if (fid > rx->active_frame_id) {
-        reset_rx_frame(rx, fid, total, flags);
-      } else if (fid < rx->active_frame_id) {
-        continue;
-      }
-
-      if ((flags & ZPSYNC_CRUISE_FLAG_PARITY) != 0) {
-        uint16_t p_idx = (fidx >= total) ? (uint16_t)(fidx - total) : 0U;
-        if (p_idx < ZPSYNC_CRUISE_MAX_PARITY && !rx->parity_present[p_idx]) {
-          memcpy(rx->parity[p_idx], plain + ZPSYNC_CRUISE_HDR_BYTES, plen);
-          rx->parity_lens[p_idx] = plen;
-          rx->parity_present[p_idx] = 1;
-          ++rx->parity_count;
+      for (int drain = 0; drain < 64; ++drain) {
+        uint8_t wire[ZPSYNC_CRUISE_HDR_BYTES + ZPSYNC_CRUISE_MTU +
+                     RUDP_CRYPTO_OVERHEAD_BYTES];
+        int n = recv(res->sock, (char *)wire, (int)sizeof(wire), 0);
+        if (n < 0) break;
+        if (n <= (int)(ZPSYNC_CRUISE_HDR_BYTES + RUDP_CRYPTO_OVERHEAD_BYTES)) {
+          continue;
         }
-      } else if (fidx < total && !rx->frag_present[fidx]) {
-        memcpy(rx->frags[fidx], plain + ZPSYNC_CRUISE_HDR_BYTES, plen);
-        rx->frag_lens[fidx] = plen;
-        rx->frag_present[fidx] = 1;
-        ++rx->received_count;
-        if (fidx + 1U == total) rx->last_frag_len = plen;
-      }
+        uint8_t plain[ZPSYNC_CRUISE_HDR_BYTES + ZPSYNC_CRUISE_MTU];
+        int pt_len = rudp_crypto_open(&res->crypto, NULL, 0, wire, (size_t)n, plain,
+                                      sizeof(plain));
+        if (pt_len < (int)ZPSYNC_CRUISE_HDR_BYTES) {
+          ++rx->auth_drops;
+          continue;
+        }
+        if (read_be16(plain) != ZPSYNC_CRUISE_MAGIC) continue;
 
-      int done = try_assemble_frame(rx, out_frame, max_frame_len, out_is_keyframe);
-      if (done != 0) return done;
+        uint8_t flags = plain[2];
+        uint32_t fid = read_be32(plain + 4);
+        uint16_t fidx = read_be16(plain + 8);
+        uint16_t total = read_be16(plain + 10);
+        uint16_t plen = (uint16_t)(pt_len - (int)ZPSYNC_CRUISE_HDR_BYTES);
+        if (total == 0 || total > ZPSYNC_CRUISE_MAX_FRAGS ||
+            plen > ZPSYNC_CRUISE_MTU) {
+          continue;
+        }
+
+        if (fid > rx->active_frame_id) {
+          reset_rx_frame(rx, fid, total, flags);
+        } else if (fid < rx->active_frame_id || rx->total_frags == 0 ||
+                   total != rx->total_frags) {
+          continue;
+        }
+
+        if ((flags & ZPSYNC_CRUISE_FLAG_TAIL_LEN) != 0U) {
+          uint16_t hdr_tail =
+              (uint16_t)((((uint16_t)(flags >> 4) & 0x07U) << 8) | plain[3]);
+          if (hdr_tail > 0U && hdr_tail <= ZPSYNC_CRUISE_MTU) {
+            rx->last_frag_len = hdr_tail;
+          }
+        }
+
+        if ((flags & ZPSYNC_CRUISE_FLAG_PARITY) != 0) {
+          uint16_t p_idx = (fidx >= total) ? (uint16_t)(fidx - total) : 0U;
+          if (p_idx < ZPSYNC_CRUISE_MAX_PARITY && !rx->parity_present[p_idx]) {
+            memcpy(rx->parity[p_idx], plain + ZPSYNC_CRUISE_HDR_BYTES, plen);
+            if (plen < ZPSYNC_CRUISE_MTU) {
+              memset(rx->parity[p_idx] + plen, 0, ZPSYNC_CRUISE_MTU - plen);
+            }
+            rx->parity_lens[p_idx] = plen;
+            rx->parity_present[p_idx] = 1;
+            ++rx->parity_count;
+          }
+        } else if (fidx < total && !rx->frag_present[fidx]) {
+          memcpy(rx->frags[fidx], plain + ZPSYNC_CRUISE_HDR_BYTES, plen);
+          if (plen < ZPSYNC_CRUISE_MTU) {
+            memset(rx->frags[fidx] + plen, 0, ZPSYNC_CRUISE_MTU - plen);
+          }
+          rx->frag_lens[fidx] = plen;
+          rx->frag_present[fidx] = 1;
+          ++rx->received_count;
+          if (fidx + 1U == total && rx->last_frag_len == 0U) {
+            rx->last_frag_len = plen;
+          }
+        }
+
+        int done = try_assemble_frame(rx, out_frame, max_frame_len, out_is_keyframe);
+        if (done != 0) return done;
+      }
     }
   } while (zpsync_now_ms() < deadline);
 

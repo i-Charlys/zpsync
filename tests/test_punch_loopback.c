@@ -149,9 +149,118 @@ static void test_birthday_paradox_spray(void) {
   zpsync_close(&b.res);
 }
 
+static void test_same_pc_zero_config_rendezvous(void) {
+  static const uint8_t secret[] = "zpsync-same-pc-zero-config-key";
+  peer_task_s a, b;
+  memset(&a, 0, sizeof(a));
+  memset(&b, 0, sizeof(b));
+
+  a.cfg = (zpsync_config_s){.secret = secret,
+                            .secret_len = sizeof(secret) - 1U,
+                            .disable_dht = true,
+                            .disable_sentinel = true,
+                            .punch_timeout_ms = 2500U,
+                            .time_window_override = 888ULL};
+  b.cfg = (zpsync_config_s){.secret = secret,
+                            .secret_len = sizeof(secret) - 1U,
+                            .disable_dht = true,
+                            .disable_sentinel = true,
+                            .punch_timeout_ms = 2500U,
+                            .time_window_override = 888ULL};
+
+  thread_t ta, tb;
+  THREAD_CREATE(ta, run_connect_thread, &a);
+#if defined(_WIN32)
+  Sleep(250);
+#else
+  { struct timespec ts = {0, 250000000L}; nanosleep(&ts, NULL); }
+#endif
+  THREAD_CREATE(tb, run_connect_thread, &b);
+  THREAD_JOIN(ta);
+  THREAD_JOIN(tb);
+
+  assert(a.rc == 0 && b.rc == 0);
+  assert(a.res.active_path == ZPSYNC_PATH_LOCAL_LAN);
+  assert(b.res.active_path == ZPSYNC_PATH_LOCAL_LAN);
+  assert(a.res.local_port != b.res.local_port);
+  assert(a.res.session_id == b.res.session_id);
+  assert(a.res.local_is_initiator != b.res.local_is_initiator);
+
+  const uint8_t msg[] = "same-pc-zero-config-frame";
+  uint8_t wire[128];
+  int slen = rudp_crypto_seal(&a.res.crypto, NULL, 0, msg, sizeof(msg), wire,
+                              sizeof(wire));
+  assert(slen > (int)sizeof(msg));
+  assert(send(a.res.sock, (const char *)wire, slen, 0) == slen);
+
+  uint8_t rx[128];
+  int recvd = -1;
+  for (int tries = 0; tries < 50; ++tries) {
+    int n = recv(b.res.sock, (char *)rx, sizeof(rx), 0);
+    if (n == slen) {
+      recvd = n;
+      break;
+    }
+    if (n < 0) {
+#if defined(_WIN32)
+      Sleep(5);
+#else
+      { struct timespec ts = {0, 5000000L}; nanosleep(&ts, NULL); }
+#endif
+    }
+  }
+  assert(recvd == slen);
+  uint8_t plain[128];
+  assert(rudp_crypto_open(&b.res.crypto, NULL, 0, rx, (size_t)recvd, plain,
+                          sizeof(plain)) == (int)sizeof(msg));
+  assert(memcmp(plain, msg, sizeof(msg)) == 0);
+
+  zpsync_close(&a.res);
+  zpsync_close(&b.res);
+}
+
+static void test_manual_same_port_fallback(void) {
+  static const uint8_t secret[] = "zpsync-manual-fallback-key";
+  peer_task_s a, b;
+  memset(&a, 0, sizeof(a));
+  memset(&b, 0, sizeof(b));
+
+  a.cfg = (zpsync_config_s){.secret = secret,
+                            .secret_len = sizeof(secret) - 1U,
+                            .manual_peer_ip = "127.0.0.1",
+                            .disable_sentinel = true,
+                            .punch_timeout_ms = 2500U,
+                            .time_window_override = 889ULL};
+  b.cfg = (zpsync_config_s){.secret = secret,
+                            .secret_len = sizeof(secret) - 1U,
+                            .manual_peer_ip = "127.0.0.1",
+                            .disable_sentinel = true,
+                            .punch_timeout_ms = 2500U,
+                            .time_window_override = 889ULL};
+
+  thread_t ta, tb;
+  THREAD_CREATE(ta, run_connect_thread, &a);
+#if defined(_WIN32)
+  Sleep(150);
+#else
+  { struct timespec ts = {0, 150000000L}; nanosleep(&ts, NULL); }
+#endif
+  THREAD_CREATE(tb, run_connect_thread, &b);
+  THREAD_JOIN(ta);
+  THREAD_JOIN(tb);
+
+  assert(a.rc == 0 && b.rc == 0);
+  assert(a.res.local_port != b.res.local_port);
+  assert(a.res.session_id == b.res.session_id);
+  zpsync_close(&a.res);
+  zpsync_close(&b.res);
+}
+
 int main(void) {
   test_manual_rudp_handoff_and_hop();
   test_birthday_paradox_spray();
+  test_same_pc_zero_config_rendezvous();
+  test_manual_same_port_fallback();
   printf("test_punch_loopback: PASS\n");
   return 0;
 }

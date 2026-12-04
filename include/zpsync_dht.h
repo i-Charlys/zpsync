@@ -11,6 +11,7 @@
  */
 
 #include "zpsync_crypto.h"
+#include "zpsync_punch.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -175,6 +176,54 @@ int zpsync_dht_rendezvous(const uint8_t *secret, size_t secret_len,
                           uint16_t local_announce_port, uint64_t utc_now_s,
                           uint32_t timeout_ms, zpsync_dht_peer_s *out_peers,
                           size_t max_peers);
+
+#define ZPSYNC_DHT_MAX_FRONTIER 64U
+#define ZPSYNC_DHT_MAX_RESPONDERS 16U
+
+typedef struct {
+  uint8_t node_id[ZPSYNC_DHT_NODE_ID_BYTES];
+  uint8_t ip[4];
+  uint16_t port;
+  uint8_t token[ZPSYNC_DHT_MAX_TOKEN_LEN];
+  size_t token_len;
+  uint8_t announced;
+  uint64_t last_query_ms;
+} zpsync_dht_responder_s;
+
+typedef struct {
+  zpsync_sock_t sock;
+  uint8_t self_id[ZPSYNC_DHT_NODE_ID_BYTES];
+  uint8_t info_hashes[3][ZPSYNC_DHT_NODE_ID_BYTES];
+  uint16_t local_announce_port;
+  uint64_t utc_now_s;
+  uint8_t has_self_filter;
+  uint8_t self_public_ip[4];
+  uint16_t self_public_port;
+
+  zpsync_dht_node_s frontier[ZPSYNC_DHT_MAX_FRONTIER];
+  size_t frontier_count;
+  size_t next_node_idx;
+  size_t bootstrap_count;
+
+  zpsync_dht_responder_s responders[ZPSYNC_DHT_MAX_RESPONDERS];
+  size_t responder_count;
+
+  zpsync_dht_peer_s peers[ZPSYNC_DHT_MAX_PEERS];
+  size_t peer_count;
+
+  uint16_t tx_seq;
+  uint64_t last_requery_ms;
+} zpsync_dht_ctx_s;
+
+int zpsync_dht_ctx_init(zpsync_dht_ctx_s *ctx, const uint8_t *secret,
+                        size_t secret_len, uint16_t local_announce_port,
+                        uint64_t utc_now_s, const uint8_t *opt_self_ip,
+                        uint16_t opt_self_port);
+
+int zpsync_dht_ctx_step(zpsync_dht_ctx_s *ctx, uint64_t now_ms,
+                        zpsync_dht_peer_s *out_new_peers, size_t max_new_peers);
+
+void zpsync_dht_ctx_close(zpsync_dht_ctx_s *ctx);
 
 #ifdef __cplusplus
 }
