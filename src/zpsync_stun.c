@@ -1,6 +1,7 @@
 #include "zpsync_stun.h"
 #include "zpsync_crypto.h"
 #include "zpsync_net.h"
+#include "zpsync_zcv_validator.h"
 
 #include <string.h>
 
@@ -45,23 +46,15 @@ int zpsync_stun_build_binding_request(const uint8_t tx_id[12], uint8_t *out_buf,
 int zpsync_stun_parse_binding_response(const uint8_t expected_tx_id[12],
                                        const uint8_t *pkt, size_t pkt_len,
                                        zpsync_mapped_addr_s *out_addr) {
-  if (expected_tx_id == NULL || pkt == NULL || out_addr == NULL ||
-      pkt_len < ZPSYNC_STUN_HEADER_BYTES) {
+  if (expected_tx_id == NULL || out_addr == NULL) {
+    return -1;
+  }
+  if (zpsync_zcv_validate_stun_binding_response(pkt, pkt_len, expected_tx_id) !=
+      ZPSYNC_ZCV_OK) {
     return -1;
   }
 
-  uint16_t msg_type = read_be16(pkt);
   uint16_t msg_len = read_be16(pkt + 2);
-  uint32_t cookie = read_be32(pkt + 4);
-  if (msg_type != STUN_TYPE_BINDING_RESPONSE || cookie != ZPSYNC_STUN_MAGIC_COOKIE) {
-    return -1;
-  }
-  if (memcmp(pkt + 8, expected_tx_id, 12) != 0) {
-    return -1;
-  }
-  if ((size_t)msg_len + ZPSYNC_STUN_HEADER_BYTES > pkt_len) {
-    return -1;
-  }
 
   memset(out_addr, 0, sizeof(*out_addr));
   bool found_mapped = false;

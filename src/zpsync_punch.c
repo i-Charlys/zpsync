@@ -1,5 +1,6 @@
 #include "zpsync_punch.h"
 #include "zpsync_net.h"
+#include "zpsync_zcv_validator.h"
 
 #include <string.h>
 
@@ -61,8 +62,8 @@ int zpsync_hs_seal(const uint8_t key[ZPSYNC_KEY_BYTES],
 
 int zpsync_hs_open(const uint8_t key[ZPSYNC_KEY_BYTES], const uint8_t *wire,
                    size_t wire_len, zpsync_hs_msg_s *out_msg) {
-  if (key == NULL || wire == NULL || out_msg == NULL ||
-      wire_len != ZPSYNC_HS_WIRE_BYTES) {
+  if (key == NULL || out_msg == NULL ||
+      zpsync_zcv_validate_hs_wire(wire, wire_len) != ZPSYNC_ZCV_OK) {
     return -1;
   }
 
@@ -73,7 +74,9 @@ int zpsync_hs_open(const uint8_t key[ZPSYNC_KEY_BYTES], const uint8_t *wire,
       ZPSYNC_HS_PLAIN_BYTES, wire + ZPSYNC_NONCE_BYTES + ZPSYNC_HS_PLAIN_BYTES,
       plain);
   if (rc != RUDP_OK) return -1;
-  if (read_be32(plain) != ZPSYNC_HANDSHAKE_MAGIC) return -1;
+  if (zpsync_zcv_validate_hs_plain(plain, sizeof(plain)) != ZPSYNC_ZCV_OK) {
+    return -1;
+  }
 
   out_msg->msg_type = plain[4];
   out_msg->flags = plain[5];
@@ -201,7 +204,8 @@ static int run_single_socket_handshake(const uint8_t key[ZPSYNC_KEY_BYTES],
         int n = zpsync_udp_recvfrom(sock, &r_fam, r_addr, &r_port, rx, sizeof(rx));
         if (n < 0) break;
         zpsync_hs_msg_s msg;
-        if (n == (int)ZPSYNC_HS_WIRE_BYTES &&
+        if (n > 0 &&
+            zpsync_zcv_validate_hs_wire(rx, (size_t)n) == ZPSYNC_ZCV_OK &&
             zpsync_hs_open(key, rx, (size_t)n, &msg) == 0 &&
             msg.peer_nonce != local_nonce &&
             (msg.msg_type == ZPSYNC_HS_TYPE_SYN ||
@@ -406,7 +410,8 @@ int zpsync_punch_race_v6_v4(const uint8_t key[ZPSYNC_KEY_BYTES],
           int n = zpsync_udp_recvfrom(socks[i], &r_fam, r_addr, &r_port, rx, sizeof(rx));
           if (n < 0) break;
           zpsync_hs_msg_s msg;
-          if (n == (int)ZPSYNC_HS_WIRE_BYTES &&
+          if (n > 0 &&
+              zpsync_zcv_validate_hs_wire(rx, (size_t)n) == ZPSYNC_ZCV_OK &&
               zpsync_hs_open(key, rx, (size_t)n, &msg) == 0 &&
               msg.peer_nonce != local_nonce) {
             uint64_t sid = local_nonce ^ msg.peer_nonce;
@@ -582,7 +587,8 @@ int zpsync_punch_ipv4_birthday(const uint8_t *secret, size_t secret_len,
           int n = zpsync_udp_recvfrom(socks[i], &r_fam, r_addr, &r_port, rx, sizeof(rx));
           if (n < 0) break;
           zpsync_hs_msg_s msg;
-          if (n == (int)ZPSYNC_HS_WIRE_BYTES &&
+          if (n > 0 &&
+              zpsync_zcv_validate_hs_wire(rx, (size_t)n) == ZPSYNC_ZCV_OK &&
               zpsync_hs_open(key, rx, (size_t)n, &msg) == 0 &&
               msg.peer_nonce != local_nonce) {
             uint64_t sid = local_nonce ^ msg.peer_nonce;

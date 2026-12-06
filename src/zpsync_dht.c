@@ -1,5 +1,6 @@
 #include "zpsync_dht.h"
 #include "zpsync_net.h"
+#include "zpsync_zcv_validator.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -461,7 +462,10 @@ static int parse_r_dict(zpsync_benc_reader_s *r, zpsync_dht_reply_s *rep) {
 
 int zpsync_dht_decode_reply(const uint8_t *pkt, size_t pkt_len,
                             zpsync_dht_reply_s *out_reply) {
-  if (pkt == NULL || pkt_len < 2 || out_reply == NULL) return -1;
+  if (out_reply == NULL) return -1;
+  if (zpsync_zcv_validate_krpc_bencode(pkt, pkt_len) != ZPSYNC_ZCV_OK) {
+    return -1;
+  }
   memset(out_reply, 0, sizeof(*out_reply));
 
   zpsync_benc_reader_s r;
@@ -814,7 +818,10 @@ int zpsync_dht_feed_packet(zpsync_dht_ctx_s *ctx, const uint8_t src_ip[4],
                            uint16_t src_port, const uint8_t *pkt, size_t pkt_len,
                            uint64_t now_ms, zpsync_dht_peer_s *out_new_peers,
                            size_t max_new_peers) {
-  if (ctx == NULL || pkt == NULL || pkt_len < 2U) return 0;
+  if (ctx == NULL ||
+      zpsync_zcv_validate_krpc_bencode(pkt, pkt_len) != ZPSYNC_ZCV_OK) {
+    return 0;
+  }
   zpsync_dht_reply_s rep;
   if (zpsync_dht_decode_reply(pkt, pkt_len, &rep) != 0) return 0;
 

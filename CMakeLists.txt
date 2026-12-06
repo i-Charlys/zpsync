@@ -171,6 +171,7 @@ if(ZPSYNC_BUILD_TESTS)
     test_sentinel_icmp
     test_punch_loopback
     test_nobel_breakthroughs
+    test_zcv_validator
   )
 
   foreach(test_name IN LISTS ZPSYNC_TESTS)

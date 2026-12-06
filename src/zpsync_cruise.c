@@ -1,5 +1,6 @@
 #include "zpsync_cruise.h"
 #include "zpsync_net.h"
+#include "zpsync_zcv_validator.h"
 
 #include <string.h>
 
@@ -363,27 +364,26 @@ int zpsync_cruise_recv_frame(zpsync_result_s *res, zpsync_cruise_rx_s *rx,
                      RUDP_CRYPTO_OVERHEAD_BYTES];
         int n = recv(res->sock, (char *)wire, (int)sizeof(wire), 0);
         if (n < 0) break;
-        if (n <= (int)(ZPSYNC_CRUISE_HDR_BYTES + RUDP_CRYPTO_OVERHEAD_BYTES)) {
+        if (zpsync_zcv_validate_cruise_wire(wire, (size_t)n) != ZPSYNC_ZCV_OK) {
           continue;
         }
         uint8_t plain[ZPSYNC_CRUISE_HDR_BYTES + ZPSYNC_CRUISE_MTU];
         int pt_len = rudp_crypto_open(&res->crypto, NULL, 0, wire, (size_t)n, plain,
                                       sizeof(plain));
-        if (pt_len < (int)ZPSYNC_CRUISE_HDR_BYTES) {
+        if (pt_len < 0) {
           ++rx->auth_drops;
           continue;
         }
-        if (read_be16(plain) != ZPSYNC_CRUISE_MAGIC) continue;
+        if (zpsync_zcv_validate_cruise_plain(plain, (size_t)pt_len) !=
+            ZPSYNC_ZCV_OK) {
+          continue;
+        }
 
         uint8_t flags = plain[2];
         uint32_t fid = read_be32(plain + 4);
         uint16_t fidx = read_be16(plain + 8);
         uint16_t total = read_be16(plain + 10);
         uint16_t plen = (uint16_t)(pt_len - (int)ZPSYNC_CRUISE_HDR_BYTES);
-        if (total == 0 || total > ZPSYNC_CRUISE_MAX_FRAGS ||
-            plen > ZPSYNC_CRUISE_MTU) {
-          continue;
-        }
 
         if (fid > rx->active_frame_id) {
           reset_rx_frame(rx, fid, total, flags);

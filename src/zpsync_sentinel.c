@@ -3,6 +3,7 @@
 #endif
 #include "zpsync_sentinel.h"
 #include "zpsync_net.h"
+#include "zpsync_zcv_validator.h"
 
 #include <string.h>
 
@@ -112,29 +113,14 @@ int zpsync_sentinel_build_icmp(const uint8_t key[ZPSYNC_KEY_BYTES], uint16_t icm
 
 int zpsync_sentinel_parse_icmp(const uint8_t key[ZPSYNC_KEY_BYTES], const uint8_t *pkt,
                                size_t pkt_len, zpsync_sentinel_info_s *out_info) {
-  if (key == NULL || pkt == NULL || out_info == NULL) return -1;
+  if (key == NULL || out_info == NULL) return -1;
 
-  const uint8_t *icmp = pkt;
-  size_t icmp_len = pkt_len;
-
-  /* Strip IPv4 header if raw socket delivered the IP header (IHL * 4) */
-  if (icmp_len >= 20U + ZPSYNC_SENTINEL_ICMP_BYTES && (pkt[0] >> 4) == 4U) {
-    size_t ihl = (size_t)(pkt[0] & 0x0FU) * 4U;
-    if (ihl < 20U || ihl + ZPSYNC_SENTINEL_ICMP_BYTES > icmp_len) return -1;
-    if (pkt[9] != IPPROTO_ICMP) return -1;
-    icmp = pkt + ihl;
-    icmp_len -= ihl;
-  }
-
-  if (icmp_len < ZPSYNC_SENTINEL_ICMP_BYTES) return -1;
-  if (icmp[0] != ZPSYNC_ICMP_ECHO_REQUEST && icmp[0] != ZPSYNC_ICMP_ECHO_REPLY) {
+  size_t icmp_off = 0U;
+  if (zpsync_zcv_validate_sentinel_icmp(pkt, pkt_len, &icmp_off) !=
+      ZPSYNC_ZCV_OK) {
     return -1;
   }
-
-  /* Verify RFC 1071 checksum */
-  if (zpsync_icmp_checksum(icmp, ZPSYNC_SENTINEL_ICMP_BYTES) != 0) {
-    return -1;
-  }
+  const uint8_t *icmp = pkt + icmp_off;
 
   const uint8_t *sealed = icmp + ZPSYNC_ICMP_HEADER_BYTES;
   static const uint8_t aad[] = "zpsync-sentinel-v1";
@@ -145,7 +131,10 @@ int zpsync_sentinel_parse_icmp(const uint8_t key[ZPSYNC_KEY_BYTES], const uint8_
       sealed + ZPSYNC_NONCE_BYTES + ZPSYNC_SENTINEL_PLAIN_BYTES, plain);
   if (rc != RUDP_OK) return -1;
 
-  if (read_be32(plain) != ZPSYNC_SENTINEL_MAGIC) return -1;
+  if (zpsync_zcv_validate_sentinel_plain(plain, sizeof(plain)) !=
+      ZPSYNC_ZCV_OK) {
+    return -1;
+  }
 
   out_info->timestamp_ms = read_be64(plain + 4);
   out_info->udp_port = read_be16(plain + 12);

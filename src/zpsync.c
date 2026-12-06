@@ -1,5 +1,6 @@
 #include "zpsync.h"
 #include "zpsync_net.h"
+#include "zpsync_zcv_validator.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -168,7 +169,9 @@ static void send_lan_beacon(zpsync_sock_t disc_sock, const uint8_t key[ZPSYNC_KE
 static bool parse_lan_beacon(const uint8_t key[ZPSYNC_KEY_BYTES], const uint8_t *wire,
                              size_t wire_len, uint64_t self_nonce,
                              uint16_t *out_port, uint8_t out_lan_ip[4]) {
-  if (wire_len != ZPSYNC_LAN_WIRE_BYTES) return false;
+  if (zpsync_zcv_validate_lan_wire(wire, wire_len) != ZPSYNC_ZCV_OK) {
+    return false;
+  }
   static const uint8_t aad[] = "zpsync-lan-v1";
   uint8_t plain[ZPSYNC_LAN_PLAIN_BYTES];
   if (rudp_chacha20_poly1305_decrypt(
@@ -177,12 +180,14 @@ static bool parse_lan_beacon(const uint8_t key[ZPSYNC_KEY_BYTES], const uint8_t 
           wire + ZPSYNC_NONCE_BYTES + ZPSYNC_LAN_PLAIN_BYTES, plain) != RUDP_OK) {
     return false;
   }
-  if (read_be32_z(plain) != ZPSYNC_LAN_MAGIC) return false;
+  if (zpsync_zcv_validate_lan_plain(plain, sizeof(plain)) != ZPSYNC_ZCV_OK) {
+    return false;
+  }
   uint64_t p_nonce = read_be64_z(plain + 8);
   if (p_nonce == self_nonce) return false;
   *out_port = read_be16_z(plain + 4);
   memcpy(out_lan_ip, plain + 16, 4);
-  return *out_port > 0;
+  return true;
 }
 
 static int finalize_cruise_handoff(const uint8_t key[ZPSYNC_KEY_BYTES],
@@ -565,6 +570,7 @@ int zpsync_connect(const zpsync_config_s *cfg, zpsync_result_s *out_res) {
             uint16_t announced_port = 0;
             uint8_t announced_lan[4] = {0};
             if (bfam == 4 &&
+                zpsync_zcv_validate_lan_wire(bwire, (size_t)bn) == ZPSYNC_ZCV_OK &&
                 parse_lan_beacon(key, bwire, (size_t)bn, local_nonce,
                                  &announced_port, announced_lan)) {
               const uint8_t *spub = probe.public_v4.valid ? probe.public_v4.addr : NULL;
@@ -607,7 +613,8 @@ int zpsync_connect(const zpsync_config_s *cfg, zpsync_result_s *out_res) {
             if (n < 0) break;
             if (n == 0) continue;
             zpsync_hs_msg_s msg;
-            if (n == (int)ZPSYNC_HS_WIRE_BYTES &&
+            if (n > 0 &&
+                zpsync_zcv_validate_hs_wire(rx, (size_t)n) == ZPSYNC_ZCV_OK &&
                 zpsync_hs_open(key, rx, (size_t)n, &msg) == 0 &&
                 msg.peer_nonce != local_nonce &&
                 (msg.msg_type == ZPSYNC_HS_TYPE_SYN ||
@@ -672,9 +679,9 @@ int zpsync_connect(const zpsync_config_s *cfg, zpsync_result_s *out_res) {
                 established = true;
                 break;
               }
-            } else if (have_keepalive_tx &&
-                       n >= (int)ZPSYNC_STUN_HEADER_BYTES &&
-                       read_be32_z(rx + 4) == ZPSYNC_STUN_MAGIC_COOKIE) {
+            } else if (have_keepalive_tx && n > 0 &&
+                       zpsync_zcv_validate_stun_binding_response(
+                           rx, (size_t)n, keepalive_tx_id) == ZPSYNC_ZCV_OK) {
               zpsync_mapped_addr_s ka_mapped;
               if (zpsync_stun_parse_binding_response(keepalive_tx_id, rx,
                                                      (size_t)n, &ka_mapped) == 0 &&
@@ -697,7 +704,9 @@ int zpsync_connect(const zpsync_config_s *cfg, zpsync_result_s *out_res) {
                           (unsigned)ka_mapped.port);
                 }
               }
-            } else if (dht_active && n >= 2 && rx[0] == 'd' && rfam == 4) {
+            } else if (dht_active && rfam == 4 && n >= 2 &&
+                       zpsync_zcv_validate_krpc_bencode(rx, (size_t)n) ==
+                           ZPSYNC_ZCV_OK) {
               zpsync_dht_peer_s new_peers[16];
               int nnew = zpsync_dht_feed_packet(&dht_ctx, raddr, rport, rx,
                                                 (size_t)n, now2, new_peers, 16);
@@ -869,7 +878,8 @@ int zpsync_hop_make_before_break_ex(zpsync_result_s *res, const uint8_t *secret,
         int n = zpsync_udp_recvfrom(new_sock, &rfam, raddr, &rport, rx, sizeof(rx));
         if (n < 0) break;
         zpsync_hs_msg_s rep;
-        if (n == (int)ZPSYNC_HS_WIRE_BYTES &&
+        if (n > 0 &&
+            zpsync_zcv_validate_hs_wire(rx, (size_t)n) == ZPSYNC_ZCV_OK &&
             zpsync_hs_open(key, rx, (size_t)n, &rep) == 0 &&
             rep.session_id == res->session_id && rep.flags != my_role_flag &&
             rep.hop_epoch == (uint16_t)(new_epoch & 0xFFFFU)) {
