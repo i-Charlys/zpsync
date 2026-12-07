@@ -805,7 +805,7 @@ static void test_krpc_zcv(void) {
   assert(rep_ok.is_response == 1 && rep_ok.peer_count == 1);
 
   /* Valid depth == 16 exact boundary */
-  uint8_t d16[64];
+  uint8_t d16[96];
   size_t p = 0;
   d16[p++] = 'd';
   for (int lvl = 1; lvl < 16; ++lvl) {

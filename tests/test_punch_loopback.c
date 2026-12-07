@@ -19,6 +19,7 @@ typedef HANDLE thread_t;
   } while (0)
 #else
 #include <pthread.h>
+#include <sys/socket.h>
 #include <time.h>
 typedef pthread_t thread_t;
 #define THREAD_RET void *

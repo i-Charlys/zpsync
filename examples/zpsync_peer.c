@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <sys/socket.h>
+#endif
 
 static void print_usage(const char *prog) {
   printf("Usage: %s --secret <S> [options]\n"
